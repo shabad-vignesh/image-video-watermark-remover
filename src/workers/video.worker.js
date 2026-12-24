@@ -1,4 +1,4 @@
-import { loadCV, createMask, inpaint } from './inpaint.js'
+import { loadCV, createMask, inpaint, stabilizeMaskFrames } from './inpaint.js'
 import { describeVideo, rateExpression } from './video-metadata.js'
 import { validateDimensions, validateFile } from '../js/file-validator.js'
 
@@ -13,7 +13,18 @@ async function loadEngine(assets) {
   const [{ default: createCore }, ...parts] = await Promise.all([
     import(/* @vite-ignore */ core),
     ...[0, 1].map(async part => {
-      const response = await fetch(new URL(`ffmpeg-core.wasm.${part}`, assets), { mode: 'same-origin' })
+      const url = new URL(`ffmpeg-core.wasm.${part}`, assets).href
+      let response
+      try {
+        const cache = await caches.open('clearframe-engines-v1')
+        response = await cache.match(url)
+        if (!response) {
+          response = await fetch(url, { mode: 'same-origin', cache: 'force-cache' })
+          if (response.ok) await cache.put(url, response.clone())
+        }
+      } catch {
+        response = await fetch(url, { mode: 'same-origin', cache: 'force-cache' })
+      }
       if (!response.ok) throw new Error()
       return response.blob()
     }),
@@ -96,8 +107,10 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
   const rate = rateExpression(fps)
   const total = Math.max(1, Math.round(duration * fps))
   const frameBytes = width * height * 4
-  const budget = (navigator.deviceMemory <= 4 ? 32 : 64) * MiB
-  const batchSize = Math.min(total, 90, Math.max(1, Math.floor(budget / frameBytes)))
+  const deviceMemory = navigator.deviceMemory || 4
+  const budget = (deviceMemory <= 2 ? 12 : deviceMemory <= 4 ? 24 : 48) * MiB
+  const batchLimit = deviceMemory <= 2 ? 6 : deviceMemory <= 4 ? 12 : 24
+  const batchSize = Math.min(total, batchLimit, Math.max(1, Math.floor(budget / frameBytes)))
   const batch = new Uint8Array(frameBytes * batchSize)
   const segments = []
   let used = 0
@@ -108,13 +121,16 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
     if (!used) return
     if (used % frameBytes) throw new Error('The last frame is incomplete. Try another export of this clip.')
     const count = used / frameBytes
+    const repaired = []
     for (let start = 0; start < used; start += frameBytes) {
       inpaint(cv, batch.subarray(start, start + frameBytes), width, height, plan, mode)
+      repaired.push(batch.subarray(start, start + frameBytes))
       processed++
       if (processed === 1 || processed % 5 === 0) {
         progress(Math.min(0.99, processed / total), `Repairing frame ${processed} of ~${total}`)
       }
     }
+    if (mode === 'quality') stabilizeMaskFrames(repaired, width, height, plan)
     progress(Math.min(0.99, processed / total), `Encoding through frame ${processed}`)
     const filename = `part${segments.length}.${webm ? 'webm' : 'mp4'}`
     encoder.FS.writeFile('batch.rgba', batch.subarray(0, used), { canOwn: true })

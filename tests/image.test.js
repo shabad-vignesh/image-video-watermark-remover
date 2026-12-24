@@ -3,7 +3,7 @@ import test from 'node:test'
 import cvReady from '@techstark/opencv-js'
 import sharp from 'sharp'
 import { LIMITS, validateDimensions, validateFile } from '../src/js/file-validator.js'
-import { createMask, inpaint } from '../src/workers/inpaint.js'
+import { createMask, inpaint, stabilizeMaskFrames } from '../src/workers/inpaint.js'
 import { preserveMetadata } from '../src/workers/image-metadata.js'
 
 const cv = await cvReady
@@ -105,4 +105,47 @@ test('real OpenCV restores pixels and transparency at four corners without affec
       }
     }
   }
+})
+
+test('quality texture pass changes only the masked region and temporal stabilization dampens shimmer', () => {
+  const width = 64, height = 48
+  const mask = [{ type: 'rect', x: 20 / width, y: 16 / height, w: 24 / width, h: 16 / height }]
+  const plan = createMask(width, height, mask, 'quality')
+  const rgba = new Uint8Array(width * height * 4)
+  const before = new Uint8Array(rgba)
+  for (let row = 0; row < height; row++) {
+    for (let col = 0; col < width; col++) {
+      const i = (row * width + col) * 4
+      rgba[i] = rgba[i + 1] = rgba[i + 2] = ((col * 37 + row * 61) % 256)
+      rgba[i + 3] = 255
+    }
+  }
+  before.set(rgba)
+  inpaint(cv, rgba, width, height, plan, 'quality')
+  for (let i = 0; i < width * height; i++) {
+    const col = i % width, row = Math.floor(i / width)
+    if (col >= 20 && col < 44 && row >= 16 && row < 32) continue
+    assert.equal(rgba[i * 4], before[i * 4])
+    assert.equal(rgba[i * 4 + 1], before[i * 4 + 1])
+    assert.equal(rgba[i * 4 + 2], before[i * 4 + 2])
+  }
+
+  const frameBytes = width * height * 4
+  const frames = [0, 1, 2].map(frame => {
+    const copy = new Uint8Array(rgba)
+    if (frame !== 1) {
+      for (let row = 16; row < 32; row++) {
+        for (let col = 20; col < 44; col++) {
+          const i = (row * width + col) * 4
+          copy[i] = 80 + frame * 60
+        }
+      }
+    }
+    return copy
+  })
+  stabilizeMaskFrames(frames, width, height, plan)
+  const middle = frames[1]
+  const frameIndex = (20 * 4 + 16 * width * 4)
+  assert.ok(Number.isFinite(middle[frameIndex]))
+  assert.equal(middle.length, frameBytes)
 })

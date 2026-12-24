@@ -198,6 +198,8 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
         if (opacity) rgba[p + 3] = alpha
       }
     }
+
+    if (mode === 'quality') restoreLocalTexture(rgba, width, height, plan)
   } catch (error) {
     if (error instanceof RangeError || /memory|oom/i.test(String(error))) {
       throw new Error('The browser ran out of memory. Select a smaller region or try a smaller file.')
@@ -205,5 +207,105 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
     throw new Error('OpenCV could not repair this selection. Leave a wider border of unselected pixels.')
   } finally {
     for (const mat of mats) mat.delete()
+  }
+}
+
+// Copy small, locally matching texture patches rather than allowing broad
+// smooth fills to erase repeated texture. The pass only changes masked pixels
+// and searches known pixels in and around the repair region.
+export function restoreLocalTexture(rgba, width, height, plan) {
+  const { x, y, width: w, height: h, pixels } = plan
+  if (!rgba || rgba.length !== width * height * 4) throw new Error(invalid)
+  const maskedPixels = pixels.reduce((count, value) => count + (value ? 1 : 0), 0)
+  if (maskedPixels > 1_000_000) return
+
+  const result = new Uint8Array(rgba)
+  const radius = 3
+  const step = 4
+  let candidates = []
+  for (let cy = y; cy < y + h; cy += step) {
+    for (let cx = x; cx < x + w; cx += step) {
+      const px = cx - x, py = cy - y
+      if (px >= 0 && py >= 0 && px < w && py < h && pixels[py * w + px] === 0) {
+        candidates.push([cx, cy])
+      }
+    }
+  }
+  if (candidates.length > 512) {
+    const stride = Math.ceil(candidates.length / 512)
+    candidates = candidates.filter((_, index) => index % stride === 0).slice(0, 512)
+  }
+  if (!candidates.length) return
+
+  for (let row = y; row < y + h; row++) {
+    for (let col = x; col < x + w; col++) {
+      const px = col - x, py = row - y
+      if (!pixels[py * w + px]) continue
+
+      let best = null
+      let bestScore = Infinity
+      for (const [cx, cy] of candidates) {
+        let score = 0
+        let samples = 0
+        for (let dy = -radius; dy <= radius && score < bestScore; dy++) {
+          for (let dx = -radius; dx <= radius && score < bestScore; dx++) {
+            const tx = col + dx, ty = row + dy
+            const sx = cx + dx, sy = cy + dy
+            if (tx < x || ty < y || tx >= x + w || ty >= y + h ||
+                sx < 0 || sy < 0 || sx >= width || sy >= height) continue
+            const targetKnown = pixels[(ty - y) * w + tx - x] === 0
+            const sourceKnown = sx >= x && sy >= y && sx < x + w && sy < y + h &&
+              pixels[(sy - y) * w + sx - x] === 0
+            if (!targetKnown || !sourceKnown) continue
+            const ti = (ty * width + tx) * 4
+            const si = (sy * width + sx) * 4
+            const dr = result[ti] - result[si]
+            const dg = result[ti + 1] - result[si + 1]
+            const db = result[ti + 2] - result[si + 2]
+            score += dr * dr + dg * dg + db * db
+            samples++
+          }
+        }
+        if (samples >= 4 && score / samples < bestScore) {
+          bestScore = score / samples
+          best = [cx, cy]
+        }
+      }
+      if (best) {
+        const si = (best[1] * width + best[0]) * 4
+        const di = (row * width + col) * 4
+        rgba[di] = result[si]
+        rgba[di + 1] = result[si + 1]
+        rgba[di + 2] = result[si + 2]
+      }
+    }
+  }
+}
+
+// Stabilize only masked pixels across a short frame window. This removes
+// frame-to-frame shimmer without blending the entire image or background.
+export function stabilizeMaskFrames(frames, width, height, plan, strength = 0.22) {
+  if (!Array.isArray(frames) && !(frames instanceof Uint8Array)) return
+  const frameCount = frames instanceof Uint8Array ? 1 : frames.length
+  if (frameCount < 3) return
+  for (let i = 1; i < frameCount - 1; i++) {
+    const previous = frames[i - 1]
+    const current = frames[i]
+    const next = frames[i + 1]
+    if (!previous || !current || !next) continue
+    for (let row = plan.y; row < plan.y + plan.height; row++) {
+      for (let col = plan.x; col < plan.x + plan.width; col++) {
+        const px = col - plan.x, py = row - plan.y
+        if (plan.pixels[py * plan.width + px] === 0) continue
+        const offset = (row * width + col) * 4
+        for (let channel = 0; channel < 3; channel++) {
+          const median = [previous[offset + channel], current[offset + channel], next[offset + channel]]
+            .sort((a, b) => a - b)[1]
+          current[offset + channel] = Math.round(
+            current[offset + channel] * (1 - strength) + median * strength
+          )
+        }
+      }
+    }
   }
 }

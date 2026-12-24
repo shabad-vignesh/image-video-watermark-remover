@@ -16,7 +16,8 @@ export const LIMITS = {
     maxBytes: positive(env.VITE_VIDEO_MAX_MB, 128) * MiB,
     maxPixels: 2048 * 2048,
     maxSide: 4096,
-    maxDuration: positive(env.VITE_VIDEO_MAX_SECONDS, 120),
+    maxDuration: positive(env.VITE_VIDEO_MAX_SECONDS, 120) *
+      ((globalThis.navigator?.deviceMemory || 4) <= 2 ? 0.5 : 1),
   },
 }
 

@@ -2,6 +2,11 @@
 
 ClearFrame AI is a static, browser-only image and fixed-logo removal application. Media is processed locally with OpenCV.js and FFmpeg.wasm; no file uploads or backend are required.
 
+The quality engine combines Navier-Stokes/Telea inpainting with local texture
+patch selection and short-range temporal stabilization for videos. The engine
+is traditional, local computer vision rather than a cloud model or a
+trained neural restoration model.
+
 ## Requirements
 
 - Node.js 22.12 or newer
