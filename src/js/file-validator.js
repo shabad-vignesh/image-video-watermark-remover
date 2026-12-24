@@ -1,0 +1,129 @@
+const MiB = 1024 * 1024
+const env = import.meta.env || {}
+
+function positive(value, fallback) {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : fallback
+}
+
+export const LIMITS = {
+  image: {
+    maxBytes: positive(env.VITE_IMAGE_MAX_MB, 32) * MiB,
+    maxPixels: 24_000_000,
+    maxSide: 8192,
+  },
+  video: {
+    maxBytes: positive(env.VITE_VIDEO_MAX_MB, 128) * MiB,
+    maxPixels: 2048 * 2048,
+    maxSide: 4096,
+    maxDuration: positive(env.VITE_VIDEO_MAX_SECONDS, 120),
+  },
+}
+
+// Check the container independently of File.type. Mobile file pickers sometimes
+// report an empty, generic or incorrect MIME type for otherwise valid files.
+function hasHeader(bytes, type) {
+  const tag = (start, length = 4) => String.fromCharCode(...bytes.subarray(start, start + length))
+  switch (type) {
+    case 'image/jpeg':
+      return tag(0, 3) === '\xff\xd8\xff'
+    case 'image/png':
+      return tag(0, 8) === '\x89PNG\r\n\x1a\n' && tag(12) === 'IHDR'
+    case 'image/webp':
+      return tag(0) === 'RIFF' && tag(8) === 'WEBP' && ['VP8 ', 'VP8L', 'VP8X'].includes(tag(12))
+    case 'video/webm':
+      return tag(0) === '\x1a\x45\xdf\xa3' && tag(4, bytes.length - 4).includes('webm')
+    case 'video/mp4':
+    case 'video/quicktime':
+      // Older QuickTime sources sometimes lack ftyp. Decoder validation still
+      // follows this check, including for ISO containers with an unknown brand.
+      return (tag(4) === 'ftyp' && !['avif', 'avis', 'heic', 'mif1'].includes(tag(8))) ||
+        (type === 'video/quicktime' && ['moov', 'mdat', 'wide', 'free'].includes(tag(4)))
+    default:
+      return false
+  }
+}
+
+const formats = {
+  image: { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' },
+  video: { mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm' },
+}
+
+// Inspect common headers before asking the browser to allocate decoded
+// pixels. Actual decoded dimensions are checked again by the editor.
+function checkImageHeader(bytes, type) {
+  const view = new DataView(bytes.buffer)
+  if (type === 'image/png' && bytes.length >= 24) {
+    validateDimensions(view.getUint32(16), view.getUint32(20), 'image')
+  } else if (type === 'image/webp' && bytes.length >= 30) {
+    if (bytes[15] === 88) { // VP8X
+      const size = i => 1 + bytes[i] + (bytes[i + 1] << 8) + (bytes[i + 2] << 16)
+      validateDimensions(size(24), size(27), 'image')
+    } else if (bytes[15] === 76) { // VP8L
+      const packed = view.getUint32(21, true)
+      validateDimensions((packed & 16383) + 1, ((packed >>> 14) & 16383) + 1, 'image')
+    } else {
+      validateDimensions(view.getUint16(26, true) & 16383, view.getUint16(28, true) & 16383, 'image')
+    }
+  } else if (type === 'image/jpeg') {
+    for (let i = 2; i + 9 <= bytes.length && bytes[i] === 255;) {
+      const marker = bytes[i + 1]
+      if (marker === 0xda || marker === 0xd9) break
+      if ([0xc0, 0xc1, 0xc2, 0xc3].includes(marker)) {
+        validateDimensions(view.getUint16(i + 7), view.getUint16(i + 5), 'image')
+        break
+      }
+      i += 2 + view.getUint16(i + 2)
+    }
+  }
+}
+
+export async function validateFile(file, kind) {
+  const { maxBytes } = LIMITS[kind]
+  if (!file?.size) throw new Error('This file is empty. Pick a file that opens on your device.')
+  if (file.size > maxBytes) {
+    throw new Error(`This file exceeds the ${maxBytes / MiB} MB limit. Choose a smaller ${kind}.`)
+  }
+  const extension = /\.([a-z0-9]+)$/i.exec(file.name)?.[1].toLowerCase()
+  const type = Object.hasOwn(formats[kind], extension) && formats[kind][extension]
+  if (!type) {
+    throw new Error(`Unsupported file type. Choose a ${kind === 'image' ? 'JPG, JPEG, PNG or WebP' : 'MP4, MOV or WebM'} file.`)
+  }
+  let header
+  try {
+    header = new Uint8Array(await file.slice(0, kind === 'image' ? 256 * 1024 : 512).arrayBuffer())
+  } catch {
+    throw new Error('Your browser could not read this file. Save a local copy and try again.')
+  }
+  if (header.length < 16 || !hasHeader(header, type)) {
+    throw new Error('This file is damaged or its contents do not match its extension. Try another export.')
+  }
+  if (kind === 'image') checkImageHeader(header, type)
+  return type
+}
+
+export function validateDimensions(width, height, kind, duration) {
+  const { maxSide, maxPixels, maxDuration } = LIMITS[kind]
+  if (![width, height].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error(`Cannot read this ${kind}’s dimensions. Try a different file or codec.`)
+  }
+  if (Math.max(width, height) > maxSide || width * height > maxPixels) {
+    throw new Error(`Choose a smaller ${kind} up to ${maxPixels.toLocaleString()} pixels total and ${maxSide} px per side.`)
+  }
+  if (kind === 'video' && (!Number.isFinite(duration) || duration <= 0)) {
+    throw new Error('This video has no readable duration. Re-export it as an MP4 with a timeline.')
+  }
+  if (duration > maxDuration) {
+    throw new Error(`Trim your clip to ${maxDuration} seconds or less before opening it.`)
+  }
+}
+
+export function memoryWarning(width, height, kind, bytes = 0) {
+  const memoryGB = globalThis.navigator?.deviceMemory
+  // Conservative estimates including decoded frames, Canvas and WASM heaps.
+  const estimate = (kind === 'video' ? 200 * MiB : 64 * MiB) + width * height * 24 + bytes * 2
+  if (estimate > (memoryGB || 4) * 1024 * MiB * 0.12 || (kind === 'video' && memoryGB <= 2)) {
+    return 'This edit may strain your device’s memory. Close other tabs or try a smaller file.'
+  }
+  return ''
+}

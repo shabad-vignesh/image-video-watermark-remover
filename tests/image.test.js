@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import cvReady from '@techstark/opencv-js'
+import sharp from 'sharp'
+import { LIMITS, validateDimensions, validateFile } from '../src/js/file-validator.js'
+import { createMask, inpaint } from '../src/workers/inpaint.js'
+import { preserveMetadata } from '../src/workers/image-metadata.js'
+
+const cv = await cvReady
+const solid = (alpha = 1) => sharp({ create: {
+  width: 307, height: 223, channels: alpha === 1 ? 3 : 4, background: { r: 30, g: 60, b: 70, alpha },
+} })
+const xmp = '<x:xmpmeta xmlns:x="adobe:ns:meta/">Synthetic test attribution</x:xmpmeta>'
+
+test('file validator rejects empty, oversized, disguised and invalid types', async () => {
+  await assert.rejects(validateFile(new File([], 'empty.jpg'), 'image'), /empty/)
+  await assert.rejects(validateFile({ size: LIMITS.image.maxBytes + 1 }, 'image'), /exceeds/)
+  await assert.rejects(validateFile(new File(['<svg onload="alert()"></svg>'], 'spoof.png'), 'image'), /damaged/)
+  await assert.rejects(validateFile(new File(['bad'], 'unknown'), 'video'), /Unsupported/)
+  const png = await solid().png().toBuffer()
+  await assert.rejects(validateFile(new File([png], 'renamed.jpg'), 'image'), /damaged/)
+  png.writeUInt32BE(10_000_000, 16)
+  await assert.rejects(validateFile(new File([png], 'too-large.png'), 'image'), /smaller/)
+})
+
+test('image and video limits reject invalid dimensions and durations', () => {
+  validateDimensions(2048, 2048, 'image')
+  validateDimensions(2048, 2048, 'video', LIMITS.video.maxDuration)
+  assert.throws(() => validateDimensions(1920, 1080, 'video', 0), /duration/)
+  assert.throws(() => validateDimensions(1920, 1080, 'video', Infinity), /duration/)
+  assert.throws(() => validateDimensions(1920, 1080, 'video', LIMITS.video.maxDuration + 1), /Trim/)
+  assert.throws(() => validateDimensions(LIMITS.image.maxSide + 1, 50, 'image'), /smaller/)
+  assert.throws(() => validateDimensions(0, 200, 'image'), /dimensions/)
+})
+
+for (const format of ['jpeg', 'webp', 'png']) {
+  test(`${format} accepts mixed-case extensions, keeps XMP and decodes after export`, async () => {
+    const type = 'image/' + format
+    const bytes = await solid().withXmp(xmp).toFormat(format).toBuffer()
+    const file = new File([bytes], 'Test.' + format.toUpperCase(), { type })
+    assert.equal(await validateFile(file, 'image'), type)
+    for (const alpha of format === 'webp' ? [1, 0.5] : [1]) {
+      const output = new Blob([await solid(alpha).toFormat(format).toBuffer()], { type })
+      const result = await preserveMetadata(file, output, 307, 223)
+      const image = sharp(Buffer.from(await result.arrayBuffer()))
+      const info = await image.metadata()
+      assert.equal(info.xmpAsString, xmp)
+      assert.deepEqual([info.width, info.height], [307, 223])
+      assert.equal(info.hasAlpha, alpha !== 1)
+      assert.ok((await image.raw().toBuffer()).length > 0)
+    }
+  })
+}
+
+test('a format conversion does not copy incompatible container metadata', async () => {
+  const source = new Blob([await solid().withXmp(xmp).jpeg().toBuffer()], { type: 'image/jpeg' })
+  const png = new Blob([await solid().png().toBuffer()], { type: 'image/png' })
+  assert.equal(await preserveMetadata(source, png, 307, 223), png)
+})
+
+test('a normalized brush follows a continuous rounded path and clips to the image', () => {
+  const plan = createMask(120, 60, [
+    { type: 'brush', radius: 0.05, points: [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 }] },
+    { type: 'brush', radius: 0.05, points: [{ x: 0, y: 0 }] },
+  ])
+  assert.equal(plan.pixels[0], 255)
+  assert.equal(plan.width, 120)
+  assert.equal(plan.pixels[2 * 120 + 2], 0)
+  for (let x = 0; x < 120; x++) {
+    assert.equal(plan.pixels[30 * 120 + x], 255)
+    assert.equal(plan.pixels[26 * 120 + x], 0)
+  }
+})
+
+test('empty, invalid and entire-frame masks cannot be processed', () => {
+  for (const mask of [
+    [], [{ type: 'brush', points: [], radius: 0.2 }],
+    [{ type: 'rect', x: 0, y: 0, w: 1, h: 1 }],
+    [{ type: 'rect', x: Number.NaN, y: 0.5, w: 0.5, h: 0.5 }],
+    [{ type: 'rect', x: 0, y: 0, w: 0, h: 0.5 }],
+  ]) assert.throws(() => createMask(100, 100, mask), /Select/)
+})
+
+test('real OpenCV restores pixels and transparency at four corners without affecting other pixels', () => {
+  const width = 101, height = 97, side = 16
+  for (const mode of ['fast', 'quality']) {
+    for (const x of [0, width - side]) {
+      for (const y of [0, height - side]) {
+        const mask = [{ type: 'rect', x: x / width, y: y / height, w: side / width, h: side / height }]
+        const plan = createMask(width, height, mask)
+        const rgba = new Uint8Array(width * height * 4).fill(110)
+        for (let row = y; row < y + side; row++) {
+          const offset = (row * width + x) * 4
+          rgba.fill(255, offset, offset + side * 4)
+        }
+        inpaint(cv, rgba, width, height, plan, mode)
+        for (let i = 0; i < width * height; i++) {
+          const col = i % width, row = Math.floor(i / width)
+          const inside = col >= x && col < x + side && row >= y && row < y + side
+          for (let c = 0; c < 4; c++) {
+            const diff = Math.abs(rgba[i * 4 + c] - 110)
+            assert.ok(diff <= (inside && mode === 'fast' ? 12 : 0))
+          }
+        }
+      }
+    }
+  }
+})

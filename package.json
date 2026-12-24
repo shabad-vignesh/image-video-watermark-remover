@@ -1,0 +1,27 @@
+{
+  "name": "clearframe-ai",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test": "node --test tests/*.test.js",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "engines": { "node": ">=22.12" },
+  "dependencies": {
+    "@ffmpeg/core": "0.12.10",
+    "@fontsource-variable/inter": "5.3.2",
+    "@techstark/opencv-js": "4.11.0-release.1",
+    "lucide": "1.96.0"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "playwright": "1.66.1",
+    "sharp": "0.35.6",
+    "vite": "7.3.8"
+  }
+}

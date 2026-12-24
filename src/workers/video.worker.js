@@ -1,0 +1,217 @@
+import { loadCV, createMask, inpaint } from './inpaint.js'
+import { describeVideo, rateExpression } from './video-metadata.js'
+import { validateDimensions, validateFile } from '../js/file-validator.js'
+
+const MiB = 1024 * 1024
+const progress = (fraction, message) => self.postMessage({ type: 'progress', fraction, message })
+const memoryError = 'This clip needs more memory. Close other tabs, trim the clip or lower its resolution.'
+
+// A single compilation serves both FFmpeg instances. The two static pieces
+// fit on hosts with a 25 MiB per-file limit. No cross-origin isolation needed.
+async function loadEngine(assets) {
+  const core = new URL('ffmpeg-core.js', assets).href
+  const [{ default: createCore }, ...parts] = await Promise.all([
+    import(/* @vite-ignore */ core),
+    ...[0, 1].map(async part => {
+      const response = await fetch(new URL(`ffmpeg-core.wasm.${part}`, assets), { mode: 'same-origin' })
+      if (!response.ok) throw new Error()
+      return response.blob()
+    }),
+  ])
+  const module = await WebAssembly.compile(await new Blob(parts).arrayBuffer())
+  return () => createCore({
+    instantiateWasm(imports, ready) {
+      const instance = new WebAssembly.Instance(module, imports)
+      ready(instance, module)
+      return instance.exports
+    },
+  })
+}
+
+// A read-only mount allows seeking through the original File without making
+// a second file-sized copy. Never pass an uploaded filename to FFmpeg.
+async function mountInput({ FS }, file) {
+  if (FS.filesystems.WORKERFS && typeof FileReaderSync !== 'undefined') {
+    FS.mkdir('/source')
+    FS.mount(FS.filesystems.WORKERFS, { blobs: [{ name: 'clip', data: file }] }, '/source')
+  } else {
+    FS.mkdir('/source')
+    FS.writeFile('/source/clip', new Uint8Array(await file.arrayBuffer()), { canOwn: true })
+  }
+  return ['-protocol_whitelist', 'file', '-f', /\.webm$/i.test(file.name) ? 'matroska' : 'mov', '-i', '/source/clip']
+}
+
+function command(engine, args, error, probe = false) {
+  const code = probe ? engine.ffprobe('-v', 'error', ...args) : engine.exec('-v', 'error', ...args)
+  engine.reset()
+  // @ffmpeg/core 0.12.10 leaves its return-code slot at -1 after a
+  // successful ffprobe. Verify the JSON and video track independently.
+  if (code !== 0 && !(probe && code === -1)) throw new Error(error)
+}
+
+function inspect(engine, input) {
+  const error = 'Could not read the video track. Try a local H.264 MP4 or VP9 WebM file.'
+  function probe(options) {
+    command(engine, [...options, ...input, '-o', 'info.json'], error, true)
+    try {
+      const text = engine.FS.readFile('info.json', { encoding: 'utf8' })
+      engine.FS.unlink('info.json')
+      return JSON.parse(text)
+    } catch {
+      throw new Error(error)
+    }
+  }
+  const metadata = probe([
+    '-of', 'json', '-show_entries',
+    'format=duration:stream=codec_type,codec_name,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic',
+  ])
+  return describeVideo(metadata, () => {
+    const result = probe([
+      '-of', 'json', '-select_streams', 'V:0', '-show_entries', 'packet=pts_time',
+      '-read_intervals', '%+#40000',
+    ])
+    return (result.packets || []).map(packet => packet.pts_time)
+  })
+}
+
+function codecSettings(mode, webm) {
+  const fast = mode === 'fast'
+  // Browser H.264 decoders generally require 4:2:0 and even dimensions.
+  // VP8 can keep every pixel of an odd-sized source.
+  if (webm) {
+    return ['-c:v', 'libvpx', '-threads', '1', '-deadline', 'realtime', '-cpu-used', fast ? '8' : '5',
+      '-b:v', '8M', '-crf', fast ? '16' : '10']
+  }
+  return ['-c:v', 'libx264', '-preset', fast ? 'ultrafast' : 'veryfast', '-crf', fast ? '21' : '17',
+    '-bf', '0', '-video_track_timescale', '90000']
+}
+
+// FFmpeg writes decoded RGBA bytes to a virtual device. Drain complete
+// frames into one reusable buffer and encode immediately when full. A
+// separate single-thread encoder lets the decoder run once, even for long
+// GOPs and WebM recordings with no seek index. Both run in this one worker.
+function editFrames(decoder, encoder, input, cv, job, webm) {
+  const { width, height, mask, mode, fps, duration } = job
+  const plan = createMask(width, height, mask, mode)
+  const rate = rateExpression(fps)
+  const total = Math.max(1, Math.round(duration * fps))
+  const frameBytes = width * height * 4
+  const budget = (navigator.deviceMemory <= 4 ? 32 : 64) * MiB
+  const batchSize = Math.min(total, 90, Math.max(1, Math.floor(budget / frameBytes)))
+  const batch = new Uint8Array(frameBytes * batchSize)
+  const segments = []
+  let used = 0
+  let processed = 0
+  let storedBytes = 0
+
+  function encode() {
+    if (!used) return
+    if (used % frameBytes) throw new Error('The last frame is incomplete. Try another export of this clip.')
+    const count = used / frameBytes
+    for (let start = 0; start < used; start += frameBytes) {
+      inpaint(cv, batch.subarray(start, start + frameBytes), width, height, plan, mode)
+      processed++
+      if (processed === 1 || processed % 5 === 0) {
+        progress(Math.min(0.99, processed / total), `Repairing frame ${processed} of ~${total}`)
+      }
+    }
+    progress(Math.min(0.99, processed / total), `Encoding through frame ${processed}`)
+    const filename = `part${segments.length}.${webm ? 'webm' : 'mp4'}`
+    encoder.FS.writeFile('batch.rgba', batch.subarray(0, used), { canOwn: true })
+    command(encoder, [
+      '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', `${width}x${height}`,
+      '-framerate', rate, '-i', 'batch.rgba', '-an', '-pix_fmt', 'yuv420p',
+      ...codecSettings(mode, webm), filename,
+    ], 'Could not encode this resolution. Try Fast mode or a smaller clip.')
+    encoder.FS.unlink('batch.rgba')
+    storedBytes += encoder.FS.stat(filename).size
+    if (storedBytes > (navigator.deviceMemory <= 4 ? 96 : 192) * MiB) throw new Error(memoryError)
+    segments.push(`file '${filename}'\nduration ${(count / fps).toFixed(9)}\n`)
+    used = 0
+  }
+
+  const { FS } = decoder
+  const device = FS.makedev(80, 0)
+  FS.registerDevice(device, {
+    write(stream, bytes, offset, length) {
+      let remaining = length
+      while (remaining > 0) {
+        const amount = Math.min(batch.length - used, remaining)
+        batch.set(bytes.subarray(offset, offset + amount), used)
+        offset += amount
+        used += amount
+        remaining -= amount
+        if (used === batch.length) encode()
+      }
+      return length
+    },
+  })
+  FS.mkdev('/dev/frames', device)
+  progress(0, 'Decoding video frames')
+  command(decoder, [
+    '-xerror', ...input, '-map', '0:V:0', '-an', '-sn', '-dn',
+    '-vf', `fps=${rate}:start_time=0,scale=${width}:${height},setsar=1`,
+    '-frames:v', String(total), '-pix_fmt', 'rgba', '-f', 'rawvideo', '/dev/frames',
+  ], 'Cannot decode this video. Re-export the clip as a standard H.264 MP4.')
+  encode()
+  if (!processed) throw new Error('No complete video frames decoded. Choose another clip.')
+  encoder.FS.writeFile('list.txt', segments.join(''))
+}
+
+function mux(encoder, input, webm, audioCodec) {
+  progress(null, audioCodec ? 'Joining frames and restoring audio' : 'Joining encoded frames')
+  const copy = webm ? ['opus', 'vorbis'].includes(audioCodec) : ['aac', 'mp3'].includes(audioCodec)
+  const filename = webm ? 'clean.webm' : 'clean.mp4'
+  command(encoder, [
+    '-f', 'concat', '-safe', '1', '-i', 'list.txt', ...input,
+    '-map', '0:v:0', '-map', '1:a:0?', '-map_metadata', '1', '-c:v', 'copy',
+    ...(copy ? ['-c:a', 'copy'] : ['-c:a', webm ? 'libopus' : 'aac', '-b:a', '160k']),
+    filename,
+  ], 'Could not combine the tracks. Try an MP4 with AAC audio.')
+  const bytes = encoder.FS.readFile(filename)
+  if (!bytes.length) throw new Error('The encoder returned an empty video. Try a shorter clip.')
+  return new Blob([bytes], { type: webm ? 'video/webm' : 'video/mp4' })
+}
+
+async function run(job) {
+  const { file, assets } = job
+  await validateFile(file, 'video')
+  progress(null, 'Loading local video engine')
+  let createCore
+  let decoder
+  try {
+    createCore = await loadEngine(assets)
+    decoder = await createCore()
+  } catch {
+    throw new Error('Could not load the video engine. Check your connection and reload the editor.')
+  }
+  const input = await mountInput(decoder, file)
+  progress(null, 'Reading video tracks')
+  const info = inspect(decoder, input)
+  validateDimensions(info.width, info.height, 'video', info.duration)
+  if (job.action === 'probe') return info
+  validateDimensions(job.width, job.height, 'video', info.duration)
+  progress(null, 'Preparing local inpainting')
+  const cv = await loadCV(new URL('opencv.js', assets).href)
+  const encoder = await createCore()
+  const muxInput = await mountInput(encoder, file)
+  const webm = !!(job.width % 2 || job.height % 2)
+  editFrames(decoder, encoder, input, cv, { ...job, fps: info.fps, duration: info.duration }, webm)
+  const output = mux(encoder, muxInput, webm, info.audioCodec)
+  progress(1, 'Video ready')
+  return output
+}
+
+self.onmessage = async ({ data }) => {
+  try {
+    const value = await run(data)
+    self.postMessage({ type: 'result', value })
+  } catch (error) {
+    const message = /memory|allocat|typed array/i.test(error.message) ? memoryError : error.message
+    self.postMessage({ type: 'error', message: message || 'Video processing failed. Try a shorter MP4.' })
+  } finally {
+    // No persistent storage. Closing the single-use worker discards both
+    // heaps, all mounted files and every temporary segment, including on errors.
+    self.close()
+  }
+}
