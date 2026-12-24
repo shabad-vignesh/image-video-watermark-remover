@@ -108,9 +108,11 @@ test('brush radius, dot, clipping and undoable combined mask', t => {
 })
 
 test('cancel, interrupted touches, empty clicks and teardown never commit a partial edit', () => {
+  let edits = 0
   const canvas = new Canvas()
-  const sel = new Selection(canvas, { width: 1000, height: 500 })
+  const sel = new Selection(canvas, { width: 1000, height: 500, onEdit: () => edits++ })
   canvas.drag(50, 25, 50, 25)
+  assert.equal(edits, 0)
   canvas.pointer('down', 25, 25)
   canvas.pointer('move', 40, 80)
   canvas.key('Escape')

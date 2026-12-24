@@ -127,8 +127,10 @@ export function initEditor(kind, video) {
   }
 
   function setZoom(value) {
-    const fractionX = (viewport.scrollLeft + viewport.clientWidth / 2) / viewport.scrollWidth
-    const fractionY = (viewport.scrollTop + viewport.clientHeight / 2) / viewport.scrollHeight
+    const sw = viewport.scrollWidth || viewport.clientWidth || 1
+    const sh = viewport.scrollHeight || viewport.clientHeight || 1
+    const fractionX = (viewport.scrollLeft + viewport.clientWidth / 2) / sw
+    const fractionY = (viewport.scrollTop + viewport.clientHeight / 2) / sh
     zoom = value
     layout()
     viewport.scrollLeft = fractionX * viewport.scrollWidth - viewport.clientWidth / 2
@@ -215,7 +217,7 @@ export function initEditor(kind, video) {
     await run(preview ? 'Capturing this frame…' : 'Preparing your edit…', async signal => {
       edit()
       const { width, height, file } = session
-      const mode = video ? $('mode').value : 'quality'
+      const mode = $('mode').value
       const job = { width, height, mask, mode, signal, onProgress }
       const blob = video && !preview
         ? await video.processVideo({ ...session, ...job })
@@ -286,9 +288,9 @@ export function initEditor(kind, video) {
     if (!$('permission').checked) edit()
     else message('error')
   }
+  $('mode').onchange = edit
   if (video) {
     $('preview').onclick = () => process(true)
-    $('mode').onchange = edit
   } else {
     $('format').onchange = () => {
       $('quality-field').hidden = $('format').value === 'image/png'
@@ -299,6 +301,20 @@ export function initEditor(kind, video) {
       edit()
     }
   }
+  document.addEventListener('keydown', event => {
+    if (!selection || operation || !(event.ctrlKey || event.metaKey)) return
+    const target = event.target
+    if (target instanceof HTMLElement && (target.matches('input,textarea,select,[contenteditable="true"]') || target === $('mask'))) return
+    const key = event.key.toLowerCase()
+    if (key === 'z') {
+      event.preventDefault()
+      if (event.shiftKey) selection.redo()
+      else selection.undo()
+    } else if (key === 'y' && !event.shiftKey) {
+      event.preventDefault()
+      selection.redo()
+    }
+  })
   download.onclick = event => {
     if (!output || !download.hasAttribute('download')) {
       event.preventDefault()

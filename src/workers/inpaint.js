@@ -1,14 +1,36 @@
 // The local OpenCV build embeds WASM and exposes its initialization promise
 // through the UMD wrapper. One worker owns one runtime for the job's lifetime.
 export async function loadCV(url) {
+  let blobUrl
   try {
-    if (new URL(url).origin !== self.location.origin) throw new Error()
-    const module = await import(/* @vite-ignore */ url)
+    const parsed = new URL(url)
+    if (parsed.origin !== self.location.origin) throw new Error('Untrusted OpenCV origin.')
+    const cacheName = typeof __ENGINE_CACHE_KEY__ !== 'undefined' ? `clearframe-engines-${__ENGINE_CACHE_KEY__}` : null
+    if (cacheName && typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(cacheName)
+        let response = await cache.match(url)
+        if (!response) {
+          response = await fetch(url, { mode: 'same-origin', cache: 'force-cache' })
+          if (response.ok) await cache.put(url, response.clone())
+        }
+        if (response.ok) {
+          const code = await response.text()
+          blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+        }
+      } catch {
+        blobUrl = null
+      }
+    }
+    const module = await import(/* @vite-ignore */ (blobUrl || url))
     const cv = await (module.default || globalThis.cv)
-    if (typeof cv?.inpaint !== 'function') throw new Error()
+    if (typeof cv?.inpaint !== 'function') throw new Error('OpenCV inpaint export missing.')
     return cv
-  } catch {
-    throw new Error('Could not load OpenCV. Reload the page, check your connection and try a browser with WebAssembly enabled.')
+  } catch (error) {
+    const detail = error?.message ? ` (${error.message})` : ''
+    throw new Error(`Could not load OpenCV. Reload the page, check your connection and try a browser with WebAssembly enabled.${detail}`)
+  } finally {
+    if (blobUrl) URL.revokeObjectURL(blobUrl)
   }
 }
 
@@ -154,20 +176,31 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
     // Reacquire views after allocations and inpaint calls. WASM memory can
     // grow and detach previous typed-array views mid-operation.
     const output = result.data, opacity = alphaResult?.data
-    const feather = mode === 'quality' ? 2 : 0
     for (let row = 0, i = 0; row < h; row++) {
       let p = ((row + y) * width + x) * 4
       for (let col = 0; col < w; col++, p += 4, i++) {
         if (!pixels[i]) continue
-        let red = output[i * 3]
-        let green = output[i * 3 + 1]
-        let blue = output[i * 3 + 2]
-        let alpha = opacity?.[i]
+        rgba[p] = output[i * 3]
+        rgba[p + 1] = output[i * 3 + 1]
+        rgba[p + 2] = output[i * 3 + 2]
+        if (opacity) rgba[p + 3] = opacity[i]
+      }
+    }
 
-        if (feather) {
+    // Refine border texture before feathering so the outer edge stays smoothly
+    // blended into unselected pixels instead of overwriting the feather pass.
+    // The image worker operates on a crop while video supplies a full frame.
+    if (mode === 'quality') restoreLocalTexture(rgba, width, height, cropped ? { ...plan, x, y } : plan)
+
+    if (mode === 'quality') {
+      const feather = 2
+      for (let row = 0, i = 0; row < h; row++) {
+        let p = ((row + y) * width + x) * 4
+        for (let col = 0; col < w; col++, p += 4, i++) {
+          if (!pixels[i]) continue
           let sourceRed = 0, sourceGreen = 0, sourceBlue = 0, sourceAlpha = 0
           let count = 0
-          for (let dy = -feather; dy <= feather && !count; dy++) {
+          for (let dy = -feather; dy <= feather; dy++) {
             for (let dx = -feather; dx <= feather; dx++) {
               const cx = col + dx, cy = row + dy
               if (cx < 0 || cy < 0 || cx >= w || cy >= h || pixels[cy * w + cx] !== 0) continue
@@ -180,130 +213,183 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
             }
           }
           if (count) {
-            sourceRed /= count
-            sourceGreen /= count
-            sourceBlue /= count
             // A narrow one-to-two-pixel blend removes hard boundaries without
             // altering the center of the repaired region.
-            const blend = 0.18
-            red = Math.round(red * (1 - blend) + sourceRed * blend)
-            green = Math.round(green * (1 - blend) + sourceGreen * blend)
-            blue = Math.round(blue * (1 - blend) + sourceBlue * blend)
-            if (opacity) alpha = Math.round(alpha * (1 - blend) + (sourceAlpha / count) * blend)
+            const blend = 0.22
+            rgba[p] = Math.round(rgba[p] * (1 - blend) + (sourceRed / count) * blend)
+            rgba[p + 1] = Math.round(rgba[p + 1] * (1 - blend) + (sourceGreen / count) * blend)
+            rgba[p + 2] = Math.round(rgba[p + 2] * (1 - blend) + (sourceBlue / count) * blend)
+            if (opacity) rgba[p + 3] = Math.round(rgba[p + 3] * (1 - blend) + (sourceAlpha / count) * blend)
           }
         }
-        rgba[p] = red
-        rgba[p + 1] = green
-        rgba[p + 2] = blue
-        if (opacity) rgba[p + 3] = alpha
       }
     }
-
-    if (mode === 'quality') restoreLocalTexture(rgba, width, height, plan)
   } catch (error) {
     if (error instanceof RangeError || /memory|oom/i.test(String(error))) {
       throw new Error('The browser ran out of memory. Select a smaller region or try a smaller file.')
     }
-    throw new Error('OpenCV could not repair this selection. Leave a wider border of unselected pixels.')
+    const detail = error?.message && error.message !== invalid ? ` (${error.message})` : ''
+    throw new Error(`OpenCV could not repair this selection. Leave a wider border of unselected pixels.${detail}`)
   } finally {
     for (const mat of mats) mat.delete()
   }
 }
 
-// Copy small, locally matching texture patches rather than allowing broad
-// smooth fills to erase repeated texture. The pass only changes masked pixels
-// and searches known pixels in and around the repair region.
+// Blend matching local texture patches into masked border pixels only when a
+// genuinely close match exists. Smooth fills stay untouched when no close patch
+// matches, avoiding hard seams on gradients. Only masked pixels are modified.
 export function restoreLocalTexture(rgba, width, height, plan) {
   const { x, y, width: w, height: h, pixels } = plan
   if (!rgba || rgba.length !== width * height * 4) throw new Error(invalid)
-  const maskedPixels = pixels.reduce((count, value) => count + (value ? 1 : 0), 0)
+  let maskedPixels = 0
+  for (let i = 0; i < pixels.length; i++) {
+    if (pixels[i]) maskedPixels++
+  }
   if (maskedPixels > 1_000_000) return
 
-  const result = new Uint8Array(rgba)
+  // Read from known pixels only. None of these are modified by this pass.
   const radius = 3
-  const step = 4
-  let candidates = []
+  const step = Math.max(4, Math.ceil(Math.sqrt(w * h / 1024)))
+  const candidates = []
+  let known = 0
   for (let cy = y; cy < y + h; cy += step) {
     for (let cx = x; cx < x + w; cx += step) {
-      const px = cx - x, py = cy - y
-      if (px >= 0 && py >= 0 && px < w && py < h && pixels[py * w + px] === 0) {
-        candidates.push([cx, cy])
-      }
+      if (!pixels[(cy - y) * w + cx - x]) known++
     }
   }
-  if (candidates.length > 512) {
-    const stride = Math.ceil(candidates.length / 512)
-    candidates = candidates.filter((_, index) => index % stride === 0).slice(0, 512)
+  // Keep the candidate list bounded even when two tiny brush strokes
+  // produce a bounding box spanning a large source image.
+  const stride = Math.max(1, Math.ceil(known / 256))
+  let index = 0
+  for (let cy = y; cy < y + h; cy += step) {
+    for (let cx = x; cx < x + w; cx += step) {
+      if (!pixels[(cy - y) * w + cx - x] && index++ % stride === 0) candidates.push([cx, cy])
+    }
   }
   if (!candidates.length) return
 
+  // Require a close per-pixel RGB squared error (mean <= ~36/channel^2, i.e. <= ~6/channel).
+  const maxPatchError = 120
+  const maxBlend = 0.6
+  const sampleCapacity = (radius * 2 + 1) ** 2
+  const sampleDx = new Int8Array(sampleCapacity)
+  const sampleDy = new Int8Array(sampleCapacity)
+  const sampleColors = new Uint8Array(sampleCapacity * 3)
   for (let row = y; row < y + h; row++) {
     for (let col = x; col < x + w; col++) {
       const px = col - x, py = row - y
       if (!pixels[py * w + px]) continue
 
+      let sampleCount = 0
+      for (let dy = -radius; dy <= radius; dy++) {
+        for (let dx = -radius; dx <= radius; dx++) {
+          const tx = col + dx, ty = row + dy
+          if (tx < x || ty < y || tx >= x + w || ty >= y + h ||
+              pixels[(ty - y) * w + tx - x] !== 0) continue
+          const ti = (ty * width + tx) * 4
+          sampleDx[sampleCount] = dx
+          sampleDy[sampleCount] = dy
+          sampleColors[sampleCount * 3] = rgba[ti]
+          sampleColors[sampleCount * 3 + 1] = rgba[ti + 1]
+          sampleColors[sampleCount * 3 + 2] = rgba[ti + 2]
+          sampleCount++
+        }
+      }
+      if (sampleCount < 4) continue
+
       let best = null
-      let bestScore = Infinity
-      for (const [cx, cy] of candidates) {
+      let bestScore = maxPatchError
+      candidate: for (const [cx, cy] of candidates) {
+        if (bestScore === 0) break
         let score = 0
         let samples = 0
-        for (let dy = -radius; dy <= radius && score < bestScore; dy++) {
-          for (let dx = -radius; dx <= radius && score < bestScore; dx++) {
-            const tx = col + dx, ty = row + dy
-            const sx = cx + dx, sy = cy + dy
-            if (tx < x || ty < y || tx >= x + w || ty >= y + h ||
-                sx < 0 || sy < 0 || sx >= width || sy >= height) continue
-            const targetKnown = pixels[(ty - y) * w + tx - x] === 0
-            const sourceKnown = sx >= x && sy >= y && sx < x + w && sy < y + h &&
-              pixels[(sy - y) * w + sx - x] === 0
-            if (!targetKnown || !sourceKnown) continue
-            const ti = (ty * width + tx) * 4
-            const si = (sy * width + sx) * 4
-            const dr = result[ti] - result[si]
-            const dg = result[ti + 1] - result[si + 1]
-            const db = result[ti + 2] - result[si + 2]
-            score += dr * dr + dg * dg + db * db
-            samples++
-          }
+        const cutoff = bestScore * sampleCount
+        for (let sample = 0; sample < sampleCount; sample++) {
+          const sx = cx + sampleDx[sample], sy = cy + sampleDy[sample]
+          if (sx < x || sy < y || sx >= x + w || sy >= y + h ||
+              pixels[(sy - y) * w + sx - x] !== 0) continue
+          const si = (sy * width + sx) * 4
+          const dr = sampleColors[sample * 3] - rgba[si]
+          const dg = sampleColors[sample * 3 + 1] - rgba[si + 1]
+          const db = sampleColors[sample * 3 + 2] - rgba[si + 2]
+          score += dr * dr + dg * dg + db * db
+          if (score >= cutoff) continue candidate
+          samples++
         }
-        if (samples >= 4 && score / samples < bestScore) {
-          bestScore = score / samples
-          best = [cx, cy]
+        if (samples >= 4) {
+          const mean = score / samples
+          if (mean < bestScore) {
+            bestScore = mean
+            best = [cx, cy]
+          }
         }
       }
       if (best) {
         const si = (best[1] * width + best[0]) * 4
         const di = (row * width + col) * 4
-        rgba[di] = result[si]
-        rgba[di + 1] = result[si + 1]
-        rgba[di + 2] = result[si + 2]
+        const weight = maxBlend * (1 - bestScore / maxPatchError)
+        const inv = 1 - weight
+        rgba[di] = Math.round(rgba[di] * inv + rgba[si] * weight)
+        rgba[di + 1] = Math.round(rgba[di + 1] * inv + rgba[si + 1] * weight)
+        rgba[di + 2] = Math.round(rgba[di + 2] * inv + rgba[si + 2] * weight)
       }
     }
   }
 }
 
-// Stabilize only masked pixels across a short frame window. This removes
-// frame-to-frame shimmer without blending the entire image or background.
-export function stabilizeMaskFrames(frames, width, height, plan, strength = 0.22) {
-  if (!Array.isArray(frames) && !(frames instanceof Uint8Array)) return
-  const frameCount = frames instanceof Uint8Array ? 1 : frames.length
-  if (frameCount < 3) return
-  for (let i = 1; i < frameCount - 1; i++) {
-    const previous = frames[i - 1]
+// Extract only the masked RGB pixels into a compact buffer so temporal
+// stabilization can read unmodified neighbor frames without copying full frames.
+export function extractMaskedRGB(frame, width, plan) {
+  const { x, y, width: w, height: h, pixels } = plan
+  let count = 0
+  for (let i = 0; i < pixels.length; i++) if (pixels[i]) count++
+  const out = new Uint8Array(count * 3)
+  let k = 0
+  for (let py = 0; py < h; py++) {
+    const rowOff = (y + py) * width + x
+    const maskOff = py * w
+    for (let px = 0; px < w; px++) {
+      if (!pixels[maskOff + px]) continue
+      const off = (rowOff + px) * 4
+      out[k++] = frame[off]
+      out[k++] = frame[off + 1]
+      out[k++] = frame[off + 2]
+    }
+  }
+  return out
+}
+
+// Stabilize only masked pixels using a symmetric 3-frame median blend.
+// Reads unmodified snapshots for previous/next frames so in-place writes never
+// skew subsequent frames. Optional boundary snapshots enable seamless cross-batch
+// stabilization in video.worker.js.
+export function stabilizeMaskFrames(frames, width, height, plan, strength = 0.22, { prevOriginal = null, nextOriginal = null } = {}) {
+  if (!Array.isArray(frames) || !frames.length) return
+  const frameCount = frames.length
+  const totalWithBounds = frameCount + (prevOriginal ? 1 : 0) + (nextOriginal ? 1 : 0)
+  if (totalWithBounds < 3) return
+
+  const { x, y, width: w, height: h, pixels } = plan
+  const snapshots = frames.map(frame => frame ? extractMaskedRGB(frame, width, plan) : null)
+
+  for (let i = 0; i < frameCount; i++) {
     const current = frames[i]
-    const next = frames[i + 1]
-    if (!previous || !current || !next) continue
-    for (let row = plan.y; row < plan.y + plan.height; row++) {
-      for (let col = plan.x; col < plan.x + plan.width; col++) {
-        const px = col - plan.x, py = row - plan.y
-        if (plan.pixels[py * plan.width + px] === 0) continue
-        const offset = (row * width + col) * 4
-        for (let channel = 0; channel < 3; channel++) {
-          const median = [previous[offset + channel], current[offset + channel], next[offset + channel]]
-            .sort((a, b) => a - b)[1]
-          current[offset + channel] = Math.round(
-            current[offset + channel] * (1 - strength) + median * strength
-          )
+    const prev = i > 0 ? snapshots[i - 1] : prevOriginal
+    const cur = snapshots[i]
+    const next = i < frameCount - 1 ? snapshots[i + 1] : nextOriginal
+    if (!current || !prev || !cur || !next) continue
+
+    let k = 0
+    for (let py = 0; py < h; py++) {
+      const rowOff = (y + py) * width + x
+      const maskOff = py * w
+      for (let px = 0; px < w; px++) {
+        if (!pixels[maskOff + px]) continue
+        const off = (rowOff + px) * 4
+        for (let channel = 0; channel < 3; channel++, k++) {
+          const a = prev[k], b = cur[k], c = next[k]
+          const median = a + b + c - Math.min(a, b, c) - Math.max(a, b, c)
+          current[off + channel] = Math.round(b * (1 - strength) + median * strength)
         }
       }
     }

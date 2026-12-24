@@ -1,4 +1,4 @@
-import { loadCV, createMask, inpaint, stabilizeMaskFrames } from './inpaint.js'
+import { loadCV, createMask, inpaint, extractMaskedRGB, stabilizeMaskFrames } from './inpaint.js'
 import { describeVideo, rateExpression } from './video-metadata.js'
 import { validateDimensions, validateFile } from '../js/file-validator.js'
 
@@ -8,24 +8,38 @@ const memoryError = 'This clip needs more memory. Close other tabs, trim the cli
 
 // A single compilation serves both FFmpeg instances. The two static pieces
 // fit on hosts with a 25 MiB per-file limit. No cross-origin isolation needed.
+async function openEngineCache() {
+  if (typeof caches === 'undefined') return null
+  const prefix = 'clearframe-engines-'
+  const key = typeof __ENGINE_CACHE_KEY__ !== 'undefined' ? __ENGINE_CACHE_KEY__ : 'dev'
+  const current = prefix + key
+  try {
+    const keys = await caches.keys()
+    await Promise.all(keys.filter(name => name.startsWith(prefix) && name !== current).map(name => caches.delete(name)))
+    return await caches.open(current)
+  } catch {
+    return null
+  }
+}
+
 async function loadEngine(assets) {
   const core = new URL('ffmpeg-core.js', assets).href
+  const cache = await openEngineCache()
   const [{ default: createCore }, ...parts] = await Promise.all([
     import(/* @vite-ignore */ core),
     ...[0, 1].map(async part => {
       const url = new URL(`ffmpeg-core.wasm.${part}`, assets).href
       let response
       try {
-        const cache = await caches.open('clearframe-engines-v1')
-        response = await cache.match(url)
+        response = await cache?.match(url)
         if (!response) {
           response = await fetch(url, { mode: 'same-origin', cache: 'force-cache' })
-          if (response.ok) await cache.put(url, response.clone())
+          if (response.ok && cache) await cache.put(url, response.clone())
         }
       } catch {
         response = await fetch(url, { mode: 'same-origin', cache: 'force-cache' })
       }
-      if (!response.ok) throw new Error()
+      if (!response?.ok) throw new Error(`Failed to fetch ffmpeg-core.wasm.${part}.`)
       return response.blob()
     }),
   ])
@@ -113,27 +127,26 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
   const batchSize = Math.min(total, batchLimit, Math.max(1, Math.floor(budget / frameBytes)))
   const batch = new Uint8Array(frameBytes * batchSize)
   const segments = []
+  const partFiles = []
   let used = 0
   let processed = 0
   let storedBytes = 0
+  let prevOriginal = null
+  let heldFrame = null
 
-  function encode() {
-    if (!used) return
-    if (used % frameBytes) throw new Error('The last frame is incomplete. Try another export of this clip.')
-    const count = used / frameBytes
-    const repaired = []
-    for (let start = 0; start < used; start += frameBytes) {
-      inpaint(cv, batch.subarray(start, start + frameBytes), width, height, plan, mode)
-      repaired.push(batch.subarray(start, start + frameBytes))
-      processed++
-      if (processed === 1 || processed % 5 === 0) {
-        progress(Math.min(0.99, processed / total), `Repairing frame ${processed} of ~${total}`)
-      }
-    }
-    if (mode === 'quality') stabilizeMaskFrames(repaired, width, height, plan)
+  function encodeChunk(frames, count) {
+    if (!count) return
+    const payload = frames instanceof Uint8Array
+      ? frames
+      : (() => {
+        const packed = new Uint8Array(count * frameBytes)
+        for (let i = 0; i < count; i++) packed.set(frames[i], i * frameBytes)
+        return packed
+      })()
     progress(Math.min(0.99, processed / total), `Encoding through frame ${processed}`)
     const filename = `part${segments.length}.${webm ? 'webm' : 'mp4'}`
-    encoder.FS.writeFile('batch.rgba', batch.subarray(0, used), { canOwn: true })
+    // Omit canOwn so Emscripten never aliases the reusable batch buffer.
+    encoder.FS.writeFile('batch.rgba', payload)
     command(encoder, [
       '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', `${width}x${height}`,
       '-framerate', rate, '-i', 'batch.rgba', '-an', '-pix_fmt', 'yuv420p',
@@ -142,7 +155,57 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
     encoder.FS.unlink('batch.rgba')
     storedBytes += encoder.FS.stat(filename).size
     if (storedBytes > (navigator.deviceMemory <= 4 ? 96 : 192) * MiB) throw new Error(memoryError)
+    partFiles.push(filename)
     segments.push(`file '${filename}'\nduration ${(count / fps).toFixed(9)}\n`)
+  }
+
+  function encode(final = false) {
+    if (used % frameBytes) throw new Error('The last frame is incomplete. Try another export of this clip.')
+    const repaired = []
+    for (let start = 0; start < used; start += frameBytes) {
+      const frame = batch.subarray(start, start + frameBytes)
+      inpaint(cv, frame, width, height, plan, mode)
+      repaired.push(frame)
+      processed++
+      if (processed === 1 || processed % 5 === 0) {
+        progress(Math.min(0.99, processed / total), `Repairing frame ${processed} of ~${total}`)
+      }
+    }
+
+    if (mode !== 'quality') {
+      if (repaired.length) encodeChunk(batch.subarray(0, used), repaired.length)
+      used = 0
+      return
+    }
+
+    // Carry one frame across batch boundaries so every interior frame of the
+    // clip receives symmetric 3-frame temporal stabilization.
+    const windowFrames = heldFrame ? [heldFrame, ...repaired] : repaired
+    if (!windowFrames.length) {
+      used = 0
+      return
+    }
+    if (final || windowFrames.length === 1) {
+      if (final) {
+        stabilizeMaskFrames(windowFrames, width, height, plan, 0.22, { prevOriginal })
+        encodeChunk(windowFrames, windowFrames.length)
+        heldFrame = null
+        prevOriginal = null
+      } else {
+        heldFrame = new Uint8Array(windowFrames[0])
+      }
+      used = 0
+      return
+    }
+
+    const emitCount = windowFrames.length - 1
+    const emitFrames = windowFrames.slice(0, emitCount)
+    const nextOriginal = extractMaskedRGB(windowFrames[emitCount], width, plan)
+    const nextPrevOriginal = extractMaskedRGB(emitFrames[emitCount - 1], width, plan)
+    stabilizeMaskFrames(emitFrames, width, height, plan, 0.22, { prevOriginal, nextOriginal })
+    heldFrame = new Uint8Array(windowFrames[emitCount])
+    prevOriginal = nextPrevOriginal
+    encodeChunk(emitFrames, emitCount)
     used = 0
   }
 
@@ -169,12 +232,13 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
     '-vf', `fps=${rate}:start_time=0,scale=${width}:${height},setsar=1`,
     '-frames:v', String(total), '-pix_fmt', 'rgba', '-f', 'rawvideo', '/dev/frames',
   ], 'Cannot decode this video. Re-export the clip as a standard H.264 MP4.')
-  encode()
+  encode(true)
   if (!processed) throw new Error('No complete video frames decoded. Choose another clip.')
   encoder.FS.writeFile('list.txt', segments.join(''))
+  return partFiles
 }
 
-function mux(encoder, input, webm, audioCodec) {
+function mux(encoder, input, webm, audioCodec, partFiles) {
   progress(null, audioCodec ? 'Joining frames and restoring audio' : 'Joining encoded frames')
   const copy = webm ? ['opus', 'vorbis'].includes(audioCodec) : ['aac', 'mp3'].includes(audioCodec)
   const filename = webm ? 'clean.webm' : 'clean.mp4'
@@ -182,8 +246,13 @@ function mux(encoder, input, webm, audioCodec) {
     '-f', 'concat', '-safe', '1', '-i', 'list.txt', ...input,
     '-map', '0:v:0', '-map', '1:a:0?', '-map_metadata', '1', '-c:v', 'copy',
     ...(copy ? ['-c:a', 'copy'] : ['-c:a', webm ? 'libopus' : 'aac', '-b:a', '160k']),
+    ...(!webm ? ['-movflags', '+faststart'] : []),
     filename,
   ], 'Could not combine the tracks. Try an MP4 with AAC audio.')
+  // Free segment files before copying the final output into JS memory.
+  for (const part of [...partFiles, 'list.txt']) {
+    try { encoder.FS.unlink(part) } catch {}
+  }
   const bytes = encoder.FS.readFile(filename)
   if (!bytes.length) throw new Error('The encoder returned an empty video. Try a shorter clip.')
   return new Blob([bytes], { type: webm ? 'video/webm' : 'video/mp4' })
@@ -198,8 +267,9 @@ async function run(job) {
   try {
     createCore = await loadEngine(assets)
     decoder = await createCore()
-  } catch {
-    throw new Error('Could not load the video engine. Check your connection and reload the editor.')
+  } catch (error) {
+    const detail = error?.message ? ` (${error.message})` : ''
+    throw new Error(`Could not load the video engine. Check your connection and reload the editor.${detail}`)
   }
   const input = await mountInput(decoder, file)
   progress(null, 'Reading video tracks')
@@ -212,8 +282,8 @@ async function run(job) {
   const encoder = await createCore()
   const muxInput = await mountInput(encoder, file)
   const webm = !!(job.width % 2 || job.height % 2)
-  editFrames(decoder, encoder, input, cv, { ...job, fps: info.fps, duration: info.duration }, webm)
-  const output = mux(encoder, muxInput, webm, info.audioCodec)
+  const partFiles = editFrames(decoder, encoder, input, cv, { ...job, fps: info.fps, duration: info.duration }, webm)
+  const output = mux(encoder, muxInput, webm, info.audioCodec, partFiles)
   progress(1, 'Video ready')
   return output
 }

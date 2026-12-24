@@ -24,8 +24,8 @@ button,a{transition:background-color .18s,color .18s,transform .18s,box-shadow .
 :focus-visible,.comparison:focus-within{outline:3px solid var(--blue);outline-offset:4px}
 .icon{display:inline-block;flex-shrink:0;vertical-align:middle;stroke-width:1.9}
 .wrap{width:min(1184px,89%);margin-inline:auto}
-.skip{position:fixed;top:10px;left:10px;z-index:10;background:var(--paper);padding:8px 16px;transform:translateY(-160%)}
-.skip:focus{transform:none}
+.skip{position:fixed;top:10px;left:10px;z-index:10;background:var(--paper);padding:8px 16px;transform:translateY(-200%);clip-path:inset(50%);pointer-events:none}
+.skip:focus{transform:none;clip-path:none;pointer-events:auto}
 
 /* Navigation */
 .site-head{position:relative;z-index:4;background:var(--bg);border-bottom:1px solid var(--rule)}

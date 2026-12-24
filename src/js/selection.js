@@ -239,13 +239,15 @@ export class Selection {
     const p = this.#cursor ?? { x: 0.5, y: 0.5 }
     if (key === ' ') {
       if (this.#drag) return
-      this.onEdit()
       this.#cursor = p
-      this.#drag = { id: null, handle: 'brush', state: this.#newStroke(p) }
+      this.#drag = { id: null, handle: 'brush', state: this.#newStroke(p), edited: false }
     } else {
       const [dx, dy] = arrows[key]
       const point = { x: clamp(p.x + dx * step / this.width, 1), y: clamp(p.y + dy * step / this.height, 1) }
-      if (this.#drag && (point.x !== p.x || point.y !== p.y)) this.#drag.state.strokes.at(-1).points.push(point)
+      if (this.#drag && (point.x !== p.x || point.y !== p.y)) {
+        if (!this.#drag.edited) { this.onEdit(); this.#drag.edited = true }
+        this.#drag.state.strokes.at(-1).points.push(point)
+      }
       this.#cursor = point
     }
     this.#schedule()
@@ -281,10 +283,9 @@ export class Selection {
     this.canvas.focus({ preventScroll: true })
     const { point, handle } = this.#locate(e)
     this.canvas.setPointerCapture(e.pointerId)
-    this.onEdit()
     const state = handle === 'brush' ? this.#newStroke(point) : { ...this.#state }
     this.#cursor = point
-    this.#drag = { id: e.pointerId, start: point, handle, state }
+    this.#drag = { id: e.pointerId, start: point, handle, state, edited: false }
     this.#schedule()
   }
 
@@ -301,8 +302,17 @@ export class Selection {
     if (drag.handle === 'brush') {
       const points = drag.state.strokes.at(-1).points
       const prev = points.at(-1)
-      if (point.x !== prev.x || point.y !== prev.y) points.push(point)
-    } else drag.state.rect = this.#dragBox(drag, point)
+      if (point.x !== prev.x || point.y !== prev.y) {
+        if (!drag.edited) { this.onEdit(); drag.edited = true }
+        points.push(point)
+      }
+    } else {
+      const nextRect = this.#dragBox(drag, point)
+      if (!sameBox(nextRect, drag.state.rect)) {
+        if (!drag.edited) { this.onEdit(); drag.edited = true }
+        drag.state.rect = nextRect
+      }
+    }
     this.#schedule()
   }
 
@@ -330,10 +340,10 @@ export class Selection {
 
   #finish(commit) {
     if (!this.#drag) return
-    const { id, state } = this.#drag
+    const { id, state, edited } = this.#drag
     this.#drag = null
     if (id !== null && this.canvas.hasPointerCapture(id)) this.canvas.releasePointerCapture(id)
-    if (commit) this.#commit(state, true)
+    if (commit) this.#commit(state, edited)
     this.#schedule()
   }
 

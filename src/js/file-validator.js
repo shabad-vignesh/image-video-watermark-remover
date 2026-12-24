@@ -38,7 +38,7 @@ function hasHeader(bytes, type) {
     case 'video/quicktime':
       // Older QuickTime sources sometimes lack ftyp. Decoder validation still
       // follows this check, including for ISO containers with an unknown brand.
-      return (tag(4) === 'ftyp' && !['avif', 'avis', 'heic', 'mif1'].includes(tag(8))) ||
+      return (tag(4) === 'ftyp' && !['avif', 'avis', 'heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(tag(8))) ||
         (type === 'video/quicktime' && ['moov', 'mdat', 'wide', 'free'].includes(tag(4)))
     default:
       return false
@@ -67,14 +67,25 @@ function checkImageHeader(bytes, type) {
       validateDimensions(view.getUint16(26, true) & 16383, view.getUint16(28, true) & 16383, 'image')
     }
   } else if (type === 'image/jpeg') {
-    for (let i = 2; i + 9 <= bytes.length && bytes[i] === 255;) {
-      const marker = bytes[i + 1]
+    let i = 2
+    while (i + 1 < bytes.length) {
+      // Skip any number of 0xFF fill bytes allowed before a JPEG marker.
+      if (bytes[i] !== 0xff) break
+      while (i < bytes.length && bytes[i] === 0xff) i++
+      if (i >= bytes.length) break
+      const marker = bytes[i++]
+      // Stuffed byte or standalone markers with no length field.
+      if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
       if (marker === 0xda || marker === 0xd9) break
-      if ([0xc0, 0xc1, 0xc2, 0xc3].includes(marker)) {
-        validateDimensions(view.getUint16(i + 7), view.getUint16(i + 5), 'image')
+      if (i + 2 > bytes.length) break
+      const length = view.getUint16(i)
+      if (length < 2) break
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (i + 7 > bytes.length) break
+        validateDimensions(view.getUint16(i + 5), view.getUint16(i + 3), 'image')
         break
       }
-      i += 2 + view.getUint16(i + 2)
+      i += length
     }
   }
 }
@@ -92,7 +103,7 @@ export async function validateFile(file, kind) {
   }
   let header
   try {
-    header = new Uint8Array(await file.slice(0, kind === 'image' ? 256 * 1024 : 512).arrayBuffer())
+    header = new Uint8Array(await file.slice(0, kind === 'image' ? 512 * 1024 : 512).arrayBuffer())
   } catch {
     throw new Error('Your browser could not read this file. Save a local copy and try again.')
   }

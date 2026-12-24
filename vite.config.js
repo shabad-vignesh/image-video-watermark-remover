@@ -1,7 +1,7 @@
 import { defineConfig, loadEnv } from 'vite'
 import { resolve } from 'node:path'
 import { writeFileSync } from 'node:fs'
-import { prepareAssets } from './scripts/engines.js'
+import { engineCacheKey, prepareAssets } from './scripts/engines.js'
 import { pages, renderPage } from './scripts/pages.js'
 
 export default defineConfig(({mode}) => {
@@ -20,6 +20,7 @@ export default defineConfig(({mode}) => {
   writeFileSync('public/robots.txt', `User-agent: *\nAllow: /\nSitemap: ${site}sitemap.xml\n`)
   return {
     base, appType: 'mpa',
+    define: { __ENGINE_CACHE_KEY__: JSON.stringify(engineCacheKey) },
     worker: {format: 'es'},
     build: {rollupOptions: {input: Object.keys(pages).map(id => resolve(id + '.html'))}},
     plugins: [{

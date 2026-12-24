@@ -55,11 +55,13 @@ try {
     await page.locator('#studio').waitFor({ state: 'visible' })
     await page.locator('#preset').selectOption('top-left')
     assert.ok(await page.locator('#mask').isVisible())
+    const resetOverflow = await page.locator('#reset').evaluate(el => el.scrollWidth > el.clientWidth)
+    assert.equal(resetOverflow, false, `Reset button overflows at ${viewport.width}px`)
+    await page.screenshot({ path: `test-results/image-${viewport.width}.png`, fullPage: true })
     await page.locator('#permission').check()
     await page.locator('#process').click()
     await page.locator('#download').waitFor({ state: 'visible', timeout: 180_000 })
     await page.screenshot({ path: `test-results/processed-image-${viewport.width}.png`, fullPage: true })
-    await page.screenshot({ path: `test-results/image-${viewport.width}.png`, fullPage: true })
 
     const editorAxe = await new AxeBuilder({ page }).analyze()
     assert.deepEqual(editorAxe.violations, [], `Image editor accessibility violations at ${viewport.width}px`)
@@ -72,7 +74,21 @@ try {
 
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
   const page = await context.newPage()
-  for (const path of ['video-editor.html', 'how-it-works.html', 'about.html', 'faq.html', '404.html']) {
+  await page.goto(`${baseURL}video-editor.html`, { waitUntil: 'networkidle' })
+  await page.locator('#sample').click()
+  await page.locator('#studio').waitFor({ state: 'visible', timeout: 60_000 })
+  await page.locator('#preset').selectOption('bottom-right')
+  await page.locator('#permission').check()
+  await page.locator('#preview').click()
+  await page.locator('#comparison').waitFor({ state: 'visible', timeout: 60_000 })
+  await page.locator('#edit').click()
+  await page.locator('#mode').selectOption('fast')
+  await page.locator('#process').click()
+  await page.locator('#download').waitFor({ state: 'visible', timeout: 180_000 })
+  const videoAxe = await new AxeBuilder({ page }).analyze()
+  assert.deepEqual(videoAxe.violations, [], 'Video editor accessibility violations')
+  await page.screenshot({ path: 'test-results/processed-video-1440.png', fullPage: true })
+  for (const path of ['how-it-works.html', 'about.html', 'faq.html', '404.html']) {
     const response = await page.goto(`${baseURL}${path}`, { waitUntil: 'domcontentloaded' })
     assert.ok(response?.ok(), `${path} should load successfully`)
   }

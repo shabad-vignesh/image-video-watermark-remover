@@ -8,7 +8,10 @@ const playback = `<div class="playback">
   <span id="length"></span><button id="mute" aria-label="Mute">${icon('Volume2')}${icon('VolumeX')}</button>
 </div>`
 
-const imageOutput = `<label class="field" for="format">Output format
+const imageOutput = `<label class="field" for="mode">Processing
+  <select id="mode"><option value="quality" selected>Quality</option><option value="fast">Fast</option></select></label>
+  <p id="mode-note">Quality uses a wider repair radius and edge refinement. Fast is quicker on large images.</p>
+  <label class="field" for="format">Output format
   <select id="format"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option><option value="image/webp">WebP</option></select></label>
   <label class="slider-field" id="quality-field" hidden>Quality <output id="quality-value" for="quality">95%</output>
     <input type="range" id="quality" min="1" max="100" value="95">

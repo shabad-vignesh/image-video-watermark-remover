@@ -25,7 +25,7 @@ function icon(name) {
 
 const nav = {index:'Home', 'image-editor':'Image Editor', 'video-editor':'Video Editor', 'how-it-works':'How It Works', faq:'FAQ'}
 const url = key => '~/' + (key === 'index' ? '' : key + '.html')
-const logo = `<a class="brand" href="~/"><img src="/favicon.svg" width="40" height="40" alt="">ClearFrame<span>AI</span></a>`
+const logo = `<a class="brand" href="~/"><img src="~/favicon.svg" width="40" height="40" alt="">ClearFrame<span>AI</span></a>`
 function header(id) {
   return `<a class="skip" href="#main">Skip to content</a>
     <header class="site-head"><div class="wrap topbar">
@@ -77,8 +77,8 @@ export function renderPage(html, {id, site, canonical, env}) {
     <meta property="og:image:alt" content="Orange camper van overlooking the Pacific coast, AI-generated demo">
     <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${heading}">
     <meta name="twitter:description" content="${description}"><meta name="twitter:image" content="${image}">
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-    <link rel="preload" as="font" type="font/woff2" href="/assets/inter.woff2" crossorigin>
+    <link rel="icon" href="~/favicon.svg" type="image/svg+xml">
+    <link rel="preload" as="font" type="font/woff2" href="~/assets/inter.woff2" crossorigin>
     <script type="application/ld+json">${JSON.stringify(schema).replaceAll('<','\\u003c')}</script>
     <script>try{if(localStorage.getItem('clearframe-theme')==='dark') document.documentElement.dataset.theme='dark'}catch{}</script>
     <link rel="stylesheet" href="/src/css/main.css">
@@ -91,5 +91,6 @@ export function renderPage(html, {id, site, canonical, env}) {
     <div id="ad-slot" hidden aria-label="Advertisement"></div></aside>` : ''}
     ${footer}</body></html>`
     .replaceAll('href="~/', `href="${new URL(site).pathname}`)
+    .replaceAll('src="~/', `src="${new URL(site).pathname}`)
     .replace(/<i data-icon="(\w+)"><\/i>/g, (_, key) => icon(key))
 }
