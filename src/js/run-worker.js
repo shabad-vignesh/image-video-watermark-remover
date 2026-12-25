@@ -28,7 +28,9 @@ export function runWorker(kind, job, { signal, onProgress } = {}) {
     try {
       worker = kind === 'image'
         ? new Worker(new URL('../workers/image.worker.js', import.meta.url), { type: 'module' })
-        : new Worker(new URL('../workers/video.worker.js', import.meta.url), { type: 'module' })
+        : kind === 'detect'
+          ? new Worker(new URL('../workers/detect.worker.js', import.meta.url), { type: 'module' })
+          : new Worker(new URL('../workers/video.worker.js', import.meta.url), { type: 'module' })
       signal?.addEventListener('abort', abort, { once: true })
       worker.onerror = worker.onmessageerror = () => finish(reject, new Error(
         'The editor could not run. Reload the page, close other tabs and try a smaller file.'

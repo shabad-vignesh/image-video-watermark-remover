@@ -1,11 +1,22 @@
 # ClearFrame AI
 
-ClearFrame AI is a static, browser-only image and fixed-logo removal application. Media is processed locally with OpenCV.js and FFmpeg.wasm; no file uploads or backend are required.
+ClearFrame AI is a static, browser-only image and fixed-logo removal application featuring **exclusive automatic detection of the Google Gemini visible four-pointed star logo** (multi-scale template matching, Hu-moment shape verification, concavity/symmetry gates, transparency-aware free-form segmentation, and multi-frame video verification). Non-Gemini logos, text watermarks, subtitles, diamonds, 5-pointed stars, circles, and crosses are rejected by automatic detection.
 
-The quality engine combines Navier-Stokes/Telea inpainting with local texture
-patch selection and short-range temporal stabilization for videos. The engine
-is traditional, local computer vision rather than a cloud model or a
-trained neural restoration model.
+Media is processed locally with OpenCV.js and FFmpeg.wasm; no file uploads or backend are required. Invisible provenance signals such as SynthID are not intentionally targeted.
+
+The quality engine combines OpenCV.js Navier-Stokes/Telea inpainting with
+scene-complexity analysis, onion-peel exemplar patch synthesis, discrete
+Poisson gradient blending, adaptive sensor-grain matching, and Farneback
+dense optical-flow motion recovery + temporal stabilization for videos.
+
+It supports three local processing modes:
+- **Fast Mode:** Lightweight Telea inpainting for plain backgrounds.
+- **Smart Mode (default):** Adaptive NS/Telea + patch texture matching + Poisson blending + temporal stabilization.
+- **High Quality Mode:** Wider context, multi-scale patch synthesis, deep Poisson blending, grain matching, and optical-flow video recovery.
+
+The engine is traditional, local computer vision rather than a cloud model or
+a ~200 MB neural network (such as LaMa ONNX), keeping startup fast and memory
+bounded across consumer laptops and phones.
 
 ## Requirements
 

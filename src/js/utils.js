@@ -1,6 +1,14 @@
 export const $ = id => document.getElementById(id)
 export const bytes = n => n < 1024 ** 2 ? `${Math.ceil(n / 1024)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`
 export const clock = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
+export const clockPrecise = t => {
+  if (!Number.isFinite(t) || t < 0) return '0:00'
+  if (t >= 60) return clock(t)
+  const whole = Math.floor(t)
+  const tenths = Math.round((t - whole) * 10)
+  if (tenths === 10) return clock(whole + 1)
+  return tenths > 0 ? `0:${String(whole).padStart(2, '0')}.${tenths}` : clock(whole)
+}
 
 export function downloadName(name, type) {
   const base = name.replace(/\.[^.]*$/, '').normalize('NFKC')

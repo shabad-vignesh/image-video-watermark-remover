@@ -1,4 +1,4 @@
-import { loadCV, createMask, inpaint, extractMaskedRGB, stabilizeMaskFrames } from './inpaint.js'
+import { loadCV, createMask, inpaint, calibrateOverlayAlpha, extractMaskedRGB, opticalFlowRecover, poissonBlend, stabilizeMaskFrames } from './inpaint.js'
 import { describeVideo, rateExpression } from './video-metadata.js'
 import { validateDimensions, validateFile } from '../js/file-validator.js'
 
@@ -88,7 +88,7 @@ function inspect(engine, input) {
   }
   const metadata = probe([
     '-of', 'json', '-show_entries',
-    'format=duration:stream=codec_type,codec_name,width,height,duration,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic',
+    'format=duration,bit_rate:stream=codec_type,codec_name,width,height,duration,bit_rate,avg_frame_rate,r_frame_rate:stream_disposition=attached_pic',
   ])
   return describeVideo(metadata, () => {
     const result = probe([
@@ -101,13 +101,14 @@ function inspect(engine, input) {
 
 function codecSettings(mode, webm) {
   const fast = mode === 'fast'
+  const high = mode === 'high'
   // Browser H.264 decoders generally require 4:2:0 and even dimensions.
   // VP8 can keep every pixel of an odd-sized source.
   if (webm) {
-    return ['-c:v', 'libvpx', '-threads', '1', '-deadline', 'realtime', '-cpu-used', fast ? '8' : '5',
-      '-b:v', '8M', '-crf', fast ? '16' : '10']
+    return ['-c:v', 'libvpx', '-threads', '1', '-deadline', 'realtime', '-cpu-used', fast ? '8' : high ? '4' : '5',
+      '-b:v', '8M', '-crf', fast ? '16' : high ? '8' : '10']
   }
-  return ['-c:v', 'libx264', '-preset', fast ? 'ultrafast' : 'veryfast', '-crf', fast ? '21' : '17',
+  return ['-c:v', 'libx264', '-preset', fast ? 'ultrafast' : 'veryfast', '-crf', fast ? '21' : high ? '16' : '17',
     '-bf', '0', '-video_track_timescale', '90000']
 }
 
@@ -116,8 +117,8 @@ function codecSettings(mode, webm) {
 // separate single-thread encoder lets the decoder run once, even for long
 // GOPs and WebM recordings with no seek index. Both run in this one worker.
 function editFrames(decoder, encoder, input, cv, job, webm) {
-  const { width, height, mask, mode, fps, duration } = job
-  const plan = createMask(width, height, mask, mode)
+  const { width, height, mask, mode, fps, duration, maskOptions = {} } = job
+  const plan = createMask(width, height, mask, mode, maskOptions)
   const rate = rateExpression(fps)
   const total = Math.max(1, Math.round(duration * fps))
   const frameBytes = width * height * 4
@@ -133,6 +134,7 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
   let storedBytes = 0
   let prevOriginal = null
   let heldFrame = null
+  let calibratedOverlay = null
 
   function encodeChunk(frames, count) {
     if (!count) return
@@ -161,10 +163,35 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
 
   function encode(final = false) {
     if (used % frameBytes) throw new Error('The last frame is incomplete. Try another export of this clip.')
-    const repaired = []
+    const frameSlices = []
     for (let start = 0; start < used; start += frameBytes) {
-      const frame = batch.subarray(start, start + frameBytes)
-      inpaint(cv, frame, width, height, plan, mode)
+      frameSlices.push(batch.subarray(start, start + frameBytes))
+    }
+
+    // In High Quality mode, snapshot neighbors BEFORE spatial inpainting so dense
+    // optical flow can recover real occluded background pixels from adjacent frames
+    // when clouds, water, trees, or the camera move behind a fixed logo.
+    const rawNeighbors = mode === 'high'
+      ? frameSlices.map(f => new Uint8Array(f))
+      : null
+
+    // Calibrate fixed export-overlay opacity once across multiple frames so
+    // every frame uses identical inverse compositing (zero shimmer / better
+    // accuracy when individual frames cross dark/bright objects).
+    if (mode !== 'fast' && !calibratedOverlay && frameSlices.length >= 2) {
+      calibratedOverlay = calibrateOverlayAlpha(frameSlices, width, height, plan)
+    }
+
+    const repaired = []
+    for (let idx = 0; idx < frameSlices.length; idx++) {
+      const frame = frameSlices[idx]
+      inpaint(cv, frame, width, height, plan, mode, { ...maskOptions, frameIndex: processed, calibratedOverlay })
+      if (rawNeighbors) {
+        const nbr = idx > 0 ? rawNeighbors[idx - 1] : (idx + 1 < rawNeighbors.length ? rawNeighbors[idx + 1] : null)
+        if (nbr && opticalFlowRecover(cv, frame, nbr, width, height, plan) > 0) {
+          poissonBlend(frame, width, height, plan, { iterations: 28, omega: 1.6 })
+        }
+      }
       repaired.push(frame)
       processed++
       if (processed === 1 || processed % 5 === 0) {
@@ -172,7 +199,7 @@ function editFrames(decoder, encoder, input, cv, job, webm) {
       }
     }
 
-    if (mode !== 'quality') {
+    if (mode === 'fast') {
       if (repaired.length) encodeChunk(batch.subarray(0, used), repaired.length)
       used = 0
       return
@@ -258,6 +285,53 @@ function mux(encoder, input, webm, audioCodec, partFiles) {
   return new Blob([bytes], { type: webm ? 'video/webm' : 'video/mp4' })
 }
 
+function enhanceVideo(encoder, input, job) {
+  const { width, height, targetWidth, targetHeight, mode = 'smart', bitrateKbps, audioCodec, webm, denoise, sharpen, deblock } = job
+  const filters = []
+  // Remove compression artifacts & spatio-temporal noise BEFORE scaling so
+  // artifacts are never magnified and frame-to-frame consistency stays smooth.
+  if (deblock) filters.push('deblock=filter=weak')
+  if (denoise) filters.push(mode === 'ai-ultra' ? 'hqdn3d=2:2:4:4' : 'hqdn3d=1.4:1.4:2.8:2.8')
+  const scaled = targetWidth !== width || targetHeight !== height
+  if (scaled) {
+    const flags = mode === 'fast' ? 'bicubic' : 'lanczos'
+    filters.push(`scale=${targetWidth}:${targetHeight}:flags=${flags}`)
+  }
+  if (sharpen) {
+    const strength = mode === 'ai-ultra' ? '0.32' : mode === 'smart' ? '0.24' : '0.16'
+    filters.push(`cas=strength=${strength}`)
+  }
+  if (mode !== 'fast' && (denoise || scaled)) {
+    filters.push('gradfun=1.1:8')
+  }
+  const filename = webm ? 'enhanced.webm' : 'enhanced.mp4'
+  const copyAudio = webm ? ['opus', 'vorbis'].includes(audioCodec) : ['aac', 'mp3'].includes(audioCodec)
+  const targetKbps = Math.max(500, Math.round(Number(bitrateKbps) || 8500))
+  const vcodec = webm
+    ? ['-c:v', 'libvpx', '-threads', '1', '-deadline', 'realtime', '-cpu-used', mode === 'fast' ? '8' : '5', '-b:v', `${targetKbps}k`, '-crf', mode === 'fast' ? '16' : '10']
+    : ['-c:v', 'libx264', '-preset', mode === 'fast' ? 'ultrafast' : 'veryfast', '-b:v', `${targetKbps}k`, '-maxrate', `${Math.round(targetKbps * 1.35)}k`, '-bufsize', `${Math.round(targetKbps * 2)}k`, '-bf', '0', '-video_track_timescale', '90000']
+
+  encoder.setProgress(({ progress: frac }) => {
+    if (Number.isFinite(frac) && frac >= 0) {
+      progress(Math.min(0.98, frac), `Upscaling & enhancing video (${Math.round(frac * 100)}%)`)
+    }
+  })
+  progress(0.02, `Upscaling to ${targetWidth} × ${targetHeight}…`)
+  command(encoder, [
+    ...input,
+    '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '0',
+    ...(filters.length ? ['-vf', filters.join(',')] : []),
+    '-pix_fmt', 'yuv420p',
+    ...vcodec,
+    ...(audioCodec ? (copyAudio ? ['-c:a', 'copy'] : ['-c:a', webm ? 'libopus' : 'aac', '-b:a', '160k']) : []),
+    ...(!webm ? ['-movflags', '+faststart'] : []),
+    filename,
+  ], 'Could not upscale this video. Try a lower resolution or close other tabs.')
+  const bytes = encoder.FS.readFile(filename)
+  if (!bytes.length) throw new Error('The encoder returned an empty video. Try a lower target resolution.')
+  return new Blob([bytes], { type: webm ? 'video/webm' : 'video/mp4' })
+}
+
 async function run(job) {
   const { file, assets } = job
   await validateFile(file, 'video')
@@ -274,8 +348,20 @@ async function run(job) {
   const input = await mountInput(decoder, file)
   progress(null, 'Reading video tracks')
   const info = inspect(decoder, input)
+  if (job.action === 'probe') {
+    if (![info.width, info.height].every(n => Number.isSafeInteger(n) && n > 0) ||
+        Math.max(info.width, info.height) > 4096 || info.width * info.height > 4096 * 2160) {
+      throw new Error('Choose a smaller video up to 4096 px per side.')
+    }
+    return info
+  }
   validateDimensions(info.width, info.height, 'video', info.duration)
-  if (job.action === 'probe') return info
+  if (job.action === 'enhance') {
+    const webm = !!(job.targetWidth % 2 || job.targetHeight % 2)
+    const output = enhanceVideo(decoder, input, { ...job, width: info.width, height: info.height, audioCodec: info.audioCodec, webm })
+    progress(1, 'Enhanced video ready')
+    return output
+  }
   validateDimensions(job.width, job.height, 'video', info.duration)
   progress(null, 'Preparing local inpainting')
   const cv = await loadCV(new URL('opencv.js', assets).href)

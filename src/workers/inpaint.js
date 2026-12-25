@@ -1,3 +1,14 @@
+import { analyzeSurround, calibrateOverlayAlpha, exemplarPatchFill, matchBackgroundGrain, opticalFlowRecover, poissonBlend, recoverSemiTransparentMark } from './reconstruct.js'
+
+export { analyzeSurround, calibrateOverlayAlpha, exemplarPatchFill, matchBackgroundGrain, opticalFlowRecover, poissonBlend, recoverSemiTransparentMark }
+
+// Normalize mode names while keeping legacy 'quality' working seamlessly.
+function normalizeMode(mode) {
+  if (mode === 'fast') return 'fast'
+  if (mode === 'high') return 'high'
+  return 'smart'
+}
+
 // The local OpenCV build embeds WASM and exposes its initialization promise
 // through the UMD wrapper. One worker owns one runtime for the job's lifetime.
 export async function loadCV(url) {
@@ -49,9 +60,40 @@ function bounds(shape, width, height) {
     const right = Math.min(width, Math.round((x + w) * width))
     const bottom = Math.min(height, Math.round((y + h) * height))
     if (left >= right || top >= bottom) throw new Error(invalid)
-    return { left, top, right, bottom }
+    return { kind: 'rect', left, top, right, bottom }
   }
-  if (shape?.type !== 'brush' || !Number.isFinite(shape.radius) || shape.radius <= 0 ||
+  if (shape?.type === 'bitmap') {
+    const { x, y, w, h, width: mw, height: mh, data } = shape
+    if (![x, y, w, h].every(unit) || w <= 0 || h <= 0 || !mw || !mh || !data?.length || data.length !== mw * mh) {
+      throw new Error(invalid)
+    }
+    const left = Math.round(x * width)
+    const top = Math.round(y * height)
+    const right = Math.min(width, Math.max(left + 1, Math.round((x + w) * width)))
+    const bottom = Math.min(height, Math.max(top + 1, Math.round((y + h) * height)))
+    return { kind: 'bitmap', left, top, right, bottom, mw, mh, data }
+  }
+  if (shape?.type === 'lasso') {
+    if (!Array.isArray(shape.points) || shape.points.length < 3) throw new Error(invalid)
+    let left = width, top = height, right = 0, bottom = 0
+    const points = shape.points.map(point => {
+      if (!unit(point?.x) || !unit(point?.y)) throw new Error(invalid)
+      const x = point.x * width
+      const y = point.y * height
+      left = Math.min(left, Math.floor(x))
+      top = Math.min(top, Math.floor(y))
+      right = Math.max(right, Math.ceil(x))
+      bottom = Math.max(bottom, Math.ceil(y))
+      return { x, y }
+    })
+    left = clamp(left, width - 1)
+    top = clamp(top, height - 1)
+    right = clamp(right, width)
+    bottom = clamp(bottom, height)
+    if (left >= right || top >= bottom) throw new Error(invalid)
+    return { kind: 'lasso', left, top, right, bottom, points }
+  }
+  if ((shape?.type !== 'brush' && shape?.type !== 'erase') || !Number.isFinite(shape.radius) || shape.radius <= 0 ||
       !Array.isArray(shape.points) || !shape.points.length) throw new Error(invalid)
   const radius = Math.max(0.75, shape.radius * Math.min(width, height))
   let left = width, top = height, right = 0, bottom = 0
@@ -65,12 +107,11 @@ function bounds(shape, width, height) {
     bottom = Math.max(bottom, Math.ceil(y + radius))
     return { x, y }
   })
-  return { left, top, right, bottom, points, radius }
+  return { kind: shape.type, left, top, right, bottom, points, radius }
 }
 
-// A round brush is the set of pixel centers within radius of a path segment.
-// Include isolated clicks and interpolation between sparse pointer events.
-function paintStroke({ x, y, width, height, pixels }, { points, radius }) {
+// A round brush or eraser is the set of pixel centers within radius of a path segment.
+function paintStroke({ x, y, width, height, pixels }, { points, radius }, value = 255) {
   let a = points[0]
   for (const b of points) {
     const dx = b.x - a.x, dy = b.y - a.y
@@ -85,7 +126,7 @@ function paintStroke({ x, y, width, height, pixels }, { points, radius }) {
         const u = col + 0.5 - a.x
         const t = length2 ? clamp((u * dx + v * dy) / length2, 1) : 0
         if ((u - t * dx) ** 2 + (v - t * dy) ** 2 <= radius ** 2) {
-          pixels[(row - y) * width + col - x] = 255
+          pixels[(row - y) * width + col - x] = value
         }
       }
     }
@@ -93,16 +134,92 @@ function paintStroke({ x, y, width, height, pixels }, { points, radius }) {
   }
 }
 
+function paintBitmap({ x, y, width, height, pixels }, area) {
+  const bw = area.right - area.left
+  const bh = area.bottom - area.top
+  for (let row = Math.max(y, area.top); row < Math.min(y + height, area.bottom); row++) {
+    const sy = Math.min(area.mh - 1, Math.floor(((row - area.top + 0.5) / bh) * area.mh))
+    const srcRow = sy * area.mw
+    const dstRow = (row - y) * width - x
+    for (let col = Math.max(x, area.left); col < Math.min(x + width, area.right); col++) {
+      const sx = Math.min(area.mw - 1, Math.floor(((col - area.left + 0.5) / bw) * area.mw))
+      if (area.data[srcRow + sx]) pixels[dstRow + col] = 255
+    }
+  }
+}
+
+function paintLasso({ x, y, width, height, pixels }, { left, top, right, bottom, points }) {
+  const n = points.length
+  const yStart = Math.max(y, top)
+  const yEnd = Math.min(y + height, bottom)
+  const xMin = Math.max(x, left)
+  const xMax = Math.min(x + width, right)
+  const xs = []
+  for (let row = yStart; row < yEnd; row++) {
+    const py = row + 0.5
+    xs.length = 0
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const a = points[i], b = points[j]
+      if ((a.y > py) !== (b.y > py)) {
+        xs.push(a.x + ((py - a.y) * (b.x - a.x)) / (b.y - a.y))
+      }
+    }
+    xs.sort((a, b) => a - b)
+    const dstRow = (row - y) * width - x
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const c0 = Math.max(xMin, Math.ceil(xs[k] - 0.5))
+      const c1 = Math.min(xMax, Math.floor(xs[k + 1] + 0.5))
+      if (c0 < c1) pixels.fill(255, dstRow + c0, dstRow + c1)
+    }
+  }
+}
+
+function morphBinary(pixels, w, h, radius, dilate) {
+  if (radius <= 0) return pixels
+  const out = new Uint8Array(pixels.length)
+  const r2 = radius * radius
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w
+    for (let x = 0; x < w; x++) {
+      const cur = pixels[rowOff + x]
+      if (dilate ? cur : !cur) {
+        out[rowOff + x] = cur
+        continue
+      }
+      let hit = false
+      for (let dy = -radius; dy <= radius && !hit; dy++) {
+        const ny = y + dy
+        if (ny < 0 || ny >= h) continue
+        const nOff = ny * w
+        for (let dx = -radius; dx <= radius; dx++) {
+          if (dx * dx + dy * dy > r2) continue
+          const nx = x + dx
+          if (nx < 0 || nx >= w) continue
+          if (dilate ? pixels[nOff + nx] : !pixels[nOff + nx]) { hit = true; break }
+        }
+      }
+      out[rowOff + x] = dilate ? (hit ? 255 : 0) : (hit ? 0 : 255)
+    }
+  }
+  return out
+}
+
 // Keep the same binary mask for all frames of a clip. Only the bounded
 // selection and its context enter the WASM heap, even on large originals.
-export function createMask(width, height, mask, mode = 'quality') {
+export function createMask(width, height, mask, mode = 'quality', options = {}) {
   if (!Array.isArray(mask) || !mask.length) throw new Error(invalid)
-  const areas = mask.map(shape => bounds(shape, width, height))
-  // Quality mode keeps a wider patch of real neighboring pixels. This gives
-  // Navier-Stokes/Telea more texture information and produces softer corners.
-  const margin = mode === 'quality' ? 24 : 12
+  const allAreas = mask.map(shape => bounds(shape, width, height))
+  const additive = allAreas.filter(a => a.kind !== 'erase')
+  if (!additive.length) throw new Error(invalid)
+  const modeName = normalizeMode(mode)
+  const expansion = Math.max(-4, Math.min(12, Math.round(Number(options.expansion) || 0)))
+  const smoothing = Math.max(0, Math.min(5, Math.round(Number(options.smoothing) || 0)))
+  const extraMargin = Math.max(0, expansion) + smoothing * 2
+  // Keep a generous ring of real neighboring pixels so patch matching, Poisson
+  // blending, and optical flow have rich texture & lighting context.
+  const margin = (modeName === 'high' ? 34 : modeName === 'smart' ? 24 : 12) + extraMargin
   let x = width, y = height, right = 0, bottom = 0
-  for (const area of areas) {
+  for (const area of additive) {
     x = Math.min(x, area.left - margin)
     y = Math.min(y, area.top - margin)
     right = Math.max(right, area.right + margin)
@@ -112,11 +229,17 @@ export function createMask(width, height, mask, mode = 'quality') {
   y = Math.max(0, y)
   const w = Math.min(width, right) - x
   const h = Math.min(height, bottom) - y
-  const pixels = new Uint8Array(w * h)
+  let pixels = new Uint8Array(w * h)
   const plan = { x, y, width: w, height: h, pixels }
-  for (const area of areas) {
-    if (area.points) {
-      paintStroke(plan, area)
+  for (const area of allAreas) {
+    if (area.kind === 'brush') {
+      paintStroke(plan, area, 255)
+    } else if (area.kind === 'erase') {
+      paintStroke(plan, area, 0)
+    } else if (area.kind === 'bitmap') {
+      paintBitmap(plan, area)
+    } else if (area.kind === 'lasso') {
+      paintLasso(plan, area)
     } else {
       for (let row = area.top; row < area.bottom; row++) {
         const offset = (row - y) * w - x
@@ -124,13 +247,22 @@ export function createMask(width, height, mask, mode = 'quality') {
       }
     }
   }
+  if (smoothing > 0) {
+    const r = Math.min(2, Math.ceil(smoothing / 2))
+    pixels = morphBinary(morphBinary(pixels, w, h, r, true), w, h, r, false)
+  }
+  if (expansion !== 0) {
+    pixels = morphBinary(pixels, w, h, Math.min(12, Math.abs(expansion)), expansion > 0)
+  }
+  plan.pixels = pixels
   if (!pixels.includes(0) || !pixels.includes(255)) throw new Error(invalid)
   return plan
 }
 
 // Accept a full RGBA frame or only the ROI. Never write through to pixels
 // outside the binary mask. Inpaint alpha separately for transparent images.
-export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
+export function inpaint(cv, rgba, width, height, plan, mode = 'smart', options = {}) {
+  const modeName = normalizeMode(mode)
   const { width: w, height: h, pixels } = plan
   const cropped = width === w && height === h
   const x = cropped ? 0 : plan.x, y = cropped ? 0 : plan.y
@@ -141,8 +273,24 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
     mats.push(mat)
     return mat
   }
-  const radius = mode === 'fast' ? 3 : 8
-  const algorithm = mode === 'fast' ? cv.INPAINT_TELEA : cv.INPAINT_NS
+  const surround = modeName === 'fast' ? { kind: 'smooth', noiseSigma: 0 } : analyzeSurround(rgba, width, height, plan)
+  const radius = modeName === 'fast' ? 3 : modeName === 'high' ? 9 : 7
+  const primaryAlg = modeName === 'fast'
+    ? cv.INPAINT_TELEA
+    : (surround.kind === 'structured' ? cv.INPAINT_TELEA : cv.INPAINT_NS)
+  const localPlan = cropped ? { ...plan, x: 0, y: 0 } : plan
+  let alphaRecovered = false
+  if (modeName !== 'fast') {
+    // First attempt exact reverse alpha-blending for uniform semi-transparent
+    // neutral marks (e.g. translucent white Gemini four-pointed stars). When
+    // successful, this recovers the genuine underlying texture without guessing.
+    const rec = recoverSemiTransparentMark(rgba, width, height, localPlan, options.calibratedOverlay || null)
+    if (rec?.applied) {
+      alphaRecovered = true
+      return
+    }
+  }
+
   try {
     const stencil = allocate(cv.CV_8UC1)
     const rgb = allocate(cv.CV_8UC3)
@@ -159,7 +307,16 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
         if (rgba[p + 3] !== 255) transparent = true
       }
     }
-    cv.inpaint(rgb, stencil, result, radius, algorithm)
+    cv.inpaint(rgb, stencil, result, radius, primaryAlg)
+
+    // For complex/textured/structured scenes in Smart & High modes, blend both
+    // Navier-Stokes (smooth gradients/isophotes) and Telea (crisp structures).
+    let secondaryResult = null
+    if (modeName !== 'fast' && (surround.kind === 'textured' || surround.kind === 'structured')) {
+      secondaryResult = allocate(cv.CV_8UC3)
+      const secAlg = primaryAlg === cv.INPAINT_TELEA ? cv.INPAINT_NS : cv.INPAINT_TELEA
+      cv.inpaint(rgb, stencil, secondaryResult, radius, secAlg)
+    }
 
     let alphaResult
     if (transparent) {
@@ -170,30 +327,65 @@ export function inpaint(cv, rgba, width, height, plan, mode = 'quality') {
         let p = ((row + y) * width + x) * 4 + 3
         for (let col = 0; col < w; col++, p += 4) channel[i++] = rgba[p]
       }
-      cv.inpaint(alpha, stencil, alphaResult, radius, algorithm)
+      cv.inpaint(alpha, stencil, alphaResult, radius, primaryAlg)
     }
 
     // Reacquire views after allocations and inpaint calls. WASM memory can
     // grow and detach previous typed-array views mid-operation.
-    const output = result.data, opacity = alphaResult?.data
+    const output = result.data, secOut = secondaryResult?.data, opacity = alphaResult?.data
+    const mixSec = surround.kind === 'structured' ? 0.35 : 0.45
+    const mixPri = 1 - mixSec
     for (let row = 0, i = 0; row < h; row++) {
       let p = ((row + y) * width + x) * 4
       for (let col = 0; col < w; col++, p += 4, i++) {
         if (!pixels[i]) continue
-        rgba[p] = output[i * 3]
-        rgba[p + 1] = output[i * 3 + 1]
-        rgba[p + 2] = output[i * 3 + 2]
+        if (secOut) {
+          rgba[p] = Math.round(output[i * 3] * mixPri + secOut[i * 3] * mixSec)
+          rgba[p + 1] = Math.round(output[i * 3 + 1] * mixPri + secOut[i * 3 + 1] * mixSec)
+          rgba[p + 2] = Math.round(output[i * 3 + 2] * mixPri + secOut[i * 3 + 2] * mixSec)
+        } else {
+          rgba[p] = output[i * 3]
+          rgba[p + 1] = output[i * 3 + 1]
+          rgba[p + 2] = output[i * 3 + 2]
+        }
         if (opacity) rgba[p + 3] = opacity[i]
       }
     }
 
-    // Refine border texture before feathering so the outer edge stays smoothly
-    // blended into unselected pixels instead of overwriting the feather pass.
-    // The image worker operates on a crop while video supplies a full frame.
-    if (mode === 'quality') restoreLocalTexture(rgba, width, height, cropped ? { ...plan, x, y } : plan)
+    if (modeName !== 'fast' && !alphaRecovered) {
+      let patchCount = 0
+      if (surround.kind === 'textured' || surround.kind === 'structured') {
+        patchCount = exemplarPatchFill(rgba, width, height, localPlan, {
+          patchRadius: modeName === 'high' ? 4 : 3,
+          maxCandidates: modeName === 'high' ? 480 : 300,
+          blendStrength: 1.0,
+        })
+      }
+      // Subtle local border texture refinement only when patch synthesis did not run.
+      if (!patchCount) restoreLocalTexture(rgba, width, height, localPlan)
 
-    if (mode === 'quality') {
-      const feather = 2
+      // Discrete Poisson blending anchors color, lighting, shadow, and gradient
+      // continuity seamlessly to real surrounding pixels while preserving high-
+      // frequency texture gradients from the stamped exemplar patches.
+      if (surround.kind !== 'smooth') {
+        poissonBlend(rgba, width, height, localPlan, {
+          iterations: modeName === 'high' ? 60 : 36,
+          omega: 1.65,
+        })
+      }
+
+      // Match background sensor grain only when patch synthesis didn't already
+      // copy real textured/grainy patches from the surround.
+      if (!patchCount && surround.noiseSigma >= 1.2) {
+        matchBackgroundGrain(rgba, width, height, localPlan, surround.noiseSigma, options.frameIndex || 0)
+      }
+    }
+
+    const featherOpt = Number.isFinite(options.feather)
+      ? Math.max(0, Math.min(10, Math.round(options.feather)))
+      : (modeName === 'fast' ? 0 : 1)
+    if (featherOpt > 0) {
+      const feather = featherOpt
       for (let row = 0, i = 0; row < h; row++) {
         let p = ((row + y) * width + x) * 4
         for (let col = 0; col < w; col++, p += 4, i++) {

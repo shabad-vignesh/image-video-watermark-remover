@@ -8,5 +8,6 @@ public/robots.txt
 public/sitemap.xml
 public/assets/inter.woff2
 test-results/
+tests/fixtures/
 *.log
 .DS_Store

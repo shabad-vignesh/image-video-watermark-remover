@@ -160,3 +160,32 @@ test('holding Space paints a single keyboard stroke, Escape cancels', t => {
   sel.undo()
   assert.equal(sel.mask.length, 0)
 })
+
+test('supports lasso, magnetic, eraser, auto snap, and bitmap mask history', t => {
+  let snapped = null
+  const { canvas, sel } = setup(t, { onSnapRequest: box => { snapped = box } })
+  sel.setTool('auto')
+  canvas.drag(40, 40, 120, 90)
+  assert.ok(snapped && snapped.w > 0 && snapped.h > 0)
+
+  const bitmap = { type: 'bitmap', x: 0.1, y: 0.1, w: 0.2, h: 0.2, width: 10, height: 10, data: new Uint8Array(100).fill(255), coverage: 0.42 }
+  sel.setBitmapMask(bitmap)
+  assert.equal(sel.hasShapeMask, true)
+  assert.equal(sel.coverage, 0.42)
+
+  sel.setTool('eraser')
+  canvas.drag(75, 45, 95, 55)
+  assert.equal(sel.mask.some(s => s.type === 'erase'), true)
+
+  sel.setTool('lasso')
+  canvas.pointer('down', 100, 100)
+  canvas.pointer('move', 160, 100)
+  canvas.pointer('move', 130, 150)
+  canvas.pointer('up', 100, 100)
+  assert.equal(sel.mask.some(s => s.type === 'lasso'), true)
+
+  sel.undo()
+  assert.equal(sel.mask.some(s => s.type === 'lasso'), false)
+  sel.undo()
+  assert.equal(sel.mask.some(s => s.type === 'erase'), false)
+})

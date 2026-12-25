@@ -25,9 +25,11 @@ export function describeVideo({ streams, format }, getTimestamps) {
   if (!duration || !Number.isFinite(fps) || fps <= 0 || fps > 240) {
     throw new Error('Cannot determine a supported frame rate or duration. Re-export as a constant-rate MP4.')
   }
+  const bitrate = rational(video.bit_rate) || rational(format?.bit_rate)
   return {
     duration, fps, width: video.width, height: video.height,
     videoCodec: video.codec_name, audioCodec: audio?.codec_name || null,
+    bitrateKbps: bitrate > 0 ? Math.round(bitrate / 1000) : null,
   }
 }
 

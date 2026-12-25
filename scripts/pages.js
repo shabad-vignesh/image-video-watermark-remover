@@ -42,8 +42,8 @@ const footer = `<footer><div class="wrap">
   <div class="foot-row"><div class="foot-brand">${logo}<p>Private image and video editing,<br>right in your browser.</p></div>
   <div><h2>Tools</h2><a href="~/image-editor.html">Image Editor</a><a href="~/video-editor.html">Video Editor</a><a href="~/how-it-works.html">How It Works</a></div>
   <div><h2>ClearFrame AI</h2><a href="~/about.html">About Us</a><a href="~/contact.html">Contact Us</a><a href="~/faq.html">FAQ</a></div>
-  <div><h2>Legal</h2><a href="~/privacy.html">Privacy Policy</a><a href="~/terms.html">Terms and Conditions</a><a href="~/disclaimer.html">Disclaimer</a></div></div>
-  <div class="foot-note"><span>© ${new Date().getFullYear()} ClearFrame AI</span><span>Only edit media you own or have permission to change.</span></div>
+  <div><h2>Legal</h2><a href="~/privacy.html">Privacy Policy</a><a href="~/terms.html">Terms and Conditions</a><a href="~/disclaimer.html">Disclaimer</a><a href="https://github.com/shabad-vignesh/image-video-watermark-remover" rel="noopener">Source Code (GPL-3.0)</a></div></div>
+  <div class="foot-note"><span>© ${new Date().getFullYear()} ClearFrame AI · Independent project, not affiliated with or endorsed by Google LLC.</span><span>Only edit media you own or have permission to change.</span></div>
 </div></footer>`
 
 export function renderPage(html, {id, site, canonical, env}) {
